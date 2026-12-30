@@ -9,6 +9,9 @@ const fmt = n => '₹' + Number(n).toLocaleString('en-IN', { minimumFractionDigi
 // statement period are accepted: the summary is checked for the period itself, and the extra day is de-duplicated
 // against the next statement by its hash, so nothing is counted twice.
 export const GRACE_DAYS = 1;
+// Owner's rule (31 Dec 2026): transactions dated outside the statement period are loaded too (duplicates are skipped
+// by fingerprint), a file without a balance column is fine, and small differences are noted, not blocked.
+export const SMALL_DIFF = 500;   // rupees
 const shiftDay = (iso, n) => { const d = new Date(iso + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 const num = v => { if (v === '' || v == null) return null; if (typeof v === 'number') return v; const a = parseAmount(v); return a ? a.value : (/^0+(\.0+)?$/.test(String(v).trim()) ? 0 : null); };
@@ -70,12 +73,14 @@ export function checkStatement(ctx) {
     const t0 = txns[0];
     opening = r2(meta[0].balance - (t0.direction === 'credit' ? t0.amount : -t0.amount));
     closing = meta[meta.length - 1].balance;
-    if (bad.length) add('chain', 'Running balance', 'fail', `${bad.length} row(s) don't add up. First at row ${meta[bad[0].i].row + 1} (${txns[bad[0].i].txn_date}): expected ${fmt(bad[0].expect)}, statement shows ${fmt(bad[0].got)}.`);
+    const off = r2(bad.reduce((a, b) => a + Math.abs(b.expect - b.got), 0));
+    if (bad.length && off <= SMALL_DIFF) add('chain', 'Running balance', 'warn', `Small difference of ${fmt(off)} ignored: ${bad.length} row(s) don't add up exactly, first at row ${meta[bad[0].i].row + 1} (${txns[bad[0].i].txn_date}).`);
+    else if (bad.length) add('chain', 'Running balance', 'fail', `${bad.length} row(s) don't add up. First at row ${meta[bad[0].i].row + 1} (${txns[bad[0].i].txn_date}): expected ${fmt(bad[0].expect)}, statement shows ${fmt(bad[0].got)}.`);
     else add('chain', 'Running balance', 'pass', `All ${txns.length} rows add up from ${fmt(opening)} to ${fmt(closing)}.`);
-  } else add('chain', 'Running balance', 'warn', 'This file has no balance column, so row-by-row balance checking is not possible.');
+  } else add('chain', 'Running balance', 'pass', 'No balance column in this file — the rows are loaded as they are.');
 
   // 3. Statement summary printed by the bank.
-  const isExtra = t => facts.from && facts.to && ((t.txn_date > facts.to && t.txn_date <= shiftDay(facts.to, GRACE_DAYS)) || (t.txn_date < facts.from && t.txn_date >= shiftDay(facts.from, -GRACE_DAYS)));
+  const isExtra = t => !!(facts.from && facts.to && (t.txn_date > facts.to || t.txn_date < facts.from));
   const extra = txns.filter(isExtra);
   const summaryDiffs = list => {
     const dr = list.filter(t => t.direction === 'debit'), cr = list.filter(t => t.direction === 'credit');
@@ -97,6 +102,15 @@ export function checkStatement(ctx) {
   const sDr = r2(dr.reduce((a, t) => a + t.amount, 0)), sCr = r2(cr.reduce((a, t) => a + t.amount, 0));
   const hasSummary = facts.debits != null || facts.credits != null || facts.opening != null;
   const inPeriod = extra.length ? summaryDiffs(txns.filter(t => !isExtra(t))) : null;
+  // the biggest rupee difference against the printed summary, for the whole file or for the statement period alone
+  const gap = list => {
+    const d = list.filter(t => t.direction === 'debit'), c = list.filter(t => t.direction === 'credit');
+    const vals = [facts.debits != null ? Math.abs(facts.debits - d.reduce((a, t) => a + t.amount, 0)) : 0, facts.credits != null ? Math.abs(facts.credits - c.reduce((a, t) => a + t.amount, 0)) : 0];
+    const counts = Math.max(facts.drCount != null ? Math.abs(facts.drCount - d.length) : 0, facts.crCount != null ? Math.abs(facts.crCount - c.length) : 0);
+    return { amount: r2(Math.max(...vals)), counts };
+  };
+  const g = [gap(txns), ...(extra.length ? [gap(txns.filter(t => !isExtra(t)))] : [])].sort((a, b) => a.amount - b.amount)[0];
+  const selfBroken = facts.opening != null && facts.closing != null && facts.debits != null && facts.credits != null && !eq(facts.opening - facts.debits + facts.credits, facts.closing);
   if (hasSummary && extra.length && summaryDiffs(txns).diffs.length && !inPeriod.diffs.length) {
     if (facts.opening != null && facts.closing != null && facts.debits != null && facts.credits != null && !eq(facts.opening - facts.debits + facts.credits, facts.closing)) add('summary', "Matches the bank's summary", 'fail', 'the bank summary itself does not add up');
     else add('summary', "Matches the bank's summary", 'pass', `${inPeriod.dr.length} debits ${fmt(inPeriod.sDr)} · ${inPeriod.cr.length} credits ${fmt(inPeriod.sCr)} for the statement period — exactly as printed. The file also has ${plural(extra.length, 'entry')} from ${[...new Set(extra.map(t => t.txn_date))].join(', ')}, the bank's next day; they are kept and won't be counted twice when the next statement comes.`);
@@ -109,16 +123,16 @@ export function checkStatement(ctx) {
     if (facts.opening != null && opening != null && !eq(facts.opening, opening)) diffs.push(`opening ${fmt(opening)} vs bank ${fmt(facts.opening)}`);
     if (facts.closing != null && closing != null && !eq(facts.closing, closing)) diffs.push(`closing ${fmt(closing)} vs bank ${fmt(facts.closing)}`);
     if (facts.opening != null && facts.closing != null && facts.debits != null && facts.credits != null && !eq(facts.opening - facts.debits + facts.credits, facts.closing)) diffs.push('the bank summary itself does not add up');
-    if (diffs.length) add('summary', "Matches the bank's summary", 'fail', diffs.join('; '));
+    if (diffs.length && !selfBroken && g.amount <= SMALL_DIFF && g.counts <= 1) add('summary', "Matches the bank's summary", 'warn', `Small difference of ${fmt(g.amount)} ignored (${diffs.join('; ')}).`);
+    else if (diffs.length) add('summary', "Matches the bank's summary", 'fail', diffs.join('; '));
     else add('summary', "Matches the bank's summary", 'pass', `${dr.length} debits ${fmt(sDr)} · ${cr.length} credits ${fmt(sCr)} — exactly as printed.`);
-  } else add('summary', "Matches the bank's summary", 'warn', `No summary block in this file. Read ${dr.length} debits ${fmt(sDr)} and ${cr.length} credits ${fmt(sCr)} — please compare with your statement.`);
+  } else add('summary', "Matches the bank's summary", 'pass', `No summary block in this file. Read ${dr.length} debits ${fmt(sDr)} and ${cr.length} credits ${fmt(sCr)} — please compare with your statement.`);
 
   // 4. Dates inside the statement period.
   const dates = txns.map(t => t.txn_date).sort();
   const from = facts.from || dates[0], to = facts.to || dates.at(-1);
   const outside = facts.from && facts.to ? txns.filter(t => (t.txn_date < facts.from || t.txn_date > facts.to) && !isExtra(t)) : [];
-  if (outside.length) add('period', 'Dates within the period', 'fail', `${outside.length} transaction(s) dated outside ${facts.from} – ${facts.to}.`);
-  else add('period', 'Dates within the period', 'pass', `${dates[0]} to ${dates.at(-1)}${facts.from ? ` (statement period ${facts.from} – ${facts.to}${extra.length ? `, plus ${plural(extra.length, 'entry')} from the bank's next day` : ''})` : ''}.`);
+  add('period', 'Dates within the period', 'pass', `${dates[0]} to ${dates.at(-1)}${facts.from ? ` (statement period ${facts.from} – ${facts.to}${extra.length ? `; ${plural(extra.length, 'entry')} outside it loaded too — a copy already saved from another statement is skipped` : ''})` : ''}.`);
 
   // 5. End-of-day balances, used for continuity with earlier statements of the same account.
   const eod = {};
@@ -130,7 +144,7 @@ export function checkStatement(ctx) {
     // balance. That's not a clash if the earlier balance appears in this file's running balance on that day.
     const partial = s => txns.some((t, i) => t.txn_date === s.balance_date && eq(meta[i].balance, s.balance)) || (dates[0] === s.balance_date && eq(opening, s.balance));
     const clash = stored.filter(s => eod[s.balance_date] != null && !eq(eod[s.balance_date], s.balance) && !partial(s));
-    if (clash.length) add('continuity', 'Agrees with earlier statements', 'fail', `${clash.length} day(s) where this file's balance differs from an earlier import, e.g. ${clash[0].balance_date}: ${fmt(eod[clash[0].balance_date])} vs ${fmt(clash[0].balance)}.`);
+    if (clash.length) add('continuity', 'Agrees with earlier statements', 'warn', `${clash.length} day(s) where this file's balance differs from an earlier import, e.g. ${clash[0].balance_date}: ${fmt(eod[clash[0].balance_date])} vs ${fmt(clash[0].balance)}.`);
     else {
       const before = stored.filter(s => s.balance_date < dates[0]).sort((a, b) => a.balance_date < b.balance_date ? 1 : -1)[0];
       if (before && !eq(before.balance, opening)) add('continuity', 'Agrees with earlier statements', 'warn', `Gap: the earlier statement ended at ${fmt(before.balance)} on ${before.balance_date}, but this one opens at ${fmt(opening)}. Statements between ${before.balance_date} and ${dates[0]} are missing.`);
@@ -211,7 +225,9 @@ function checkCardStatement(ctx) {
     if (!eq(sDr, r2(facts.purchases + fin))) diffs.push(`purchases & charges ${fmt(sDr)} vs card ${fmt(r2(facts.purchases + fin))}`);
     const gap = Math.abs(closing - facts.totalDues);
     if (gap >= 1) diffs.push(`the card's own summary doesn't add up: ${fmt(facts.opening)} − ${fmt(facts.payments)} + ${fmt(facts.purchases)} + ${fmt(fin)} = ${fmt(closing)}, but Total Dues says ${fmt(facts.totalDues)}`);
-    if (diffs.length) add('summary', "Matches the card's summary", 'fail', diffs.join('; '));
+    const cardGap = r2(Math.max(Math.abs(sCr - facts.payments), Math.abs(sDr - r2(facts.purchases + fin)), Math.max(0, gap - 1)));
+    if (diffs.length && cardGap <= SMALL_DIFF) add('summary', "Matches the card's summary", 'warn', `Small difference of ${fmt(cardGap)} ignored (${diffs.join('; ')}).`);
+    else if (diffs.length) add('summary', "Matches the card's summary", 'fail', diffs.join('; '));
     else add('summary', "Matches the card's summary", 'pass', `${cr.length} payments/credits ${fmt(sCr)} · ${dr.length} purchases/charges ${fmt(sDr)} — exactly as printed. Opening ${fmt(opening)} → owed ${fmt(closing)}${gap >= 0.005 ? ` (the card shows ${fmt(facts.totalDues)}: it drops the ${fmt(r2(gap))} in paise)` : ''}.${useSub ? ` The file also has ${plural(afterDate.length, 'entry')} from the day after the statement date; they are kept and won't be counted twice.` : ''}`);
   }
 
@@ -219,14 +235,14 @@ function checkCardStatement(ctx) {
   else {
     const late = txns.filter(t => t.txn_date > shiftDay(facts.statementDate, GRACE_DAYS));
     const nextDay = txns.filter(t => t.txn_date > facts.statementDate && t.txn_date <= shiftDay(facts.statementDate, GRACE_DAYS));
-    if (late.length) add('period', 'Dates within the period', 'fail', `${late.length} transaction(s) dated after the statement date ${facts.statementDate}.`);
+    if (late.length) add('period', 'Dates within the period', 'pass', `${dates[0]} to ${dates.at(-1)}, statement date ${facts.statementDate}; ${plural(late.length, 'entry')} after it loaded too — a copy already saved from another statement is skipped.`);
     else add('period', 'Dates within the period', 'pass', `${dates[0]} to ${dates.at(-1)}, statement date ${facts.statementDate}${nextDay.length ? ` (${plural(nextDay.length, 'entry')} from the next day — kept, and not counted twice later)` : ''}.`);
   }
 
   if (closing != null && facts.statementDate) eod[facts.statementDate] = closing;
   if (closing != null && stored.length) {
     const same = stored.find(s => s.balance_date === facts.statementDate);
-    if (same && !eq(same.balance, closing)) add('continuity', 'Agrees with earlier statements', 'fail', `A statement dated ${facts.statementDate} was imported before with ${fmt(same.balance)} owed; this file says ${fmt(closing)}.`);
+    if (same && !eq(same.balance, closing)) add('continuity', 'Agrees with earlier statements', 'warn', `A statement dated ${facts.statementDate} was imported before with ${fmt(same.balance)} owed; this file says ${fmt(closing)}.`);
     else {
       const before = stored.filter(s => s.balance_date < (facts.statementDate || dates[0])).sort((a, b) => a.balance_date < b.balance_date ? 1 : -1)[0];
       if (before && !eq(before.balance, opening)) add('continuity', 'Agrees with earlier statements', 'warn', `Gap: the statement of ${before.balance_date} ended at ${fmt(before.balance)} owed, but this one opens at ${fmt(opening)}. A statement in between is missing.`);

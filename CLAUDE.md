@@ -54,7 +54,7 @@ Read the owner's private `PROGRESS.md` first (kept OUT of this repo because the 
 ## Non-negotiable rules from the owner
 
 1. **Never assume.** When unsure, raise a question in the Inbox. Don't guess, and don't merge on a guess.
-2. **Reconciliation is exact.** A statement imports only if its own totals prove the reading, and any failed check blocks the file. One extra day past the statement period is allowed.
+2. **Reconciliation, but not in the way (owner's rule, 31 Dec 2026).** Checks run on every file, but only an unreadable file or a difference over ₹500 blocks it. Transactions outside the statement period are loaded (duplicates are skipped by fingerprint); a file without a balance column is fine; small differences are written to Activity, never asked in the Inbox. EPF: load each year's passbook so the years follow on. Transfers to your own accounts are Self transfer on both sides, so spending is counted once, where the money is spent.
 3. **No double counting.**
    - Use dedupe hashes everywhere.
    - Split parents are replaced by their parts.

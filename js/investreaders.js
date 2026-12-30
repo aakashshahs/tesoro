@@ -17,6 +17,7 @@ export function dmy(s) {
   return null;
 }
 const T = l => (typeof l === 'string' ? l : l.text);
+const SMALL = 500;
 const status = checks => checks.some(c => c.status === 'fail') ? 'fail' : checks.some(c => c.status === 'warn') ? 'warn' : 'pass';
 
 // ------------------------------------------------------------------ which document is this?
@@ -90,14 +91,15 @@ function checkAxisCard(p) {
   const calc = r2(f.previous - f.payments - f.credits + f.purchases + f.cash + f.charges);
   if (!eq(calc, f.total)) diffs.push(`the card's own summary doesn't add up: ${fmt(calc)} vs Total Payment Due ${fmt(f.total)}`);
   if (f.totalDue != null && !eq(f.totalDue, f.total)) diffs.push(`Total Payment Due is ${fmt(f.totalDue)} at the top but ${fmt(f.total)} in the summary`);
-  if (diffs.length) add('summary', "Matches the card's summary", 'fail', diffs.join('; '));
+  const off = Math.max(Math.abs(cr - (f.payments + f.credits)), Math.abs(dr - (f.purchases + f.cash + f.charges)), Math.abs(calc - f.total));
+  if (diffs.length && off <= SMALL) add('summary', "Matches the card's summary", 'warn', `Small difference of ${fmt(off)} ignored (${diffs.join('; ')}).`);
+  else if (diffs.length) add('summary', "Matches the card's summary", 'fail', diffs.join('; '));
   else add('summary', "Matches the card's summary", 'pass', `${p.txns.filter(t => t.direction === 'credit').length} payments/credits ${fmt(cr)} · ${p.txns.filter(t => t.direction === 'debit').length} purchases/charges ${fmt(dr)} — exactly as printed. ${fmt(f.previous)} → owed ${fmt(f.total)}.`);
   if (f.from && f.to) {
     const nextDay = (() => { const d = new Date(f.to + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + 1); return d.toISOString().slice(0, 10); })();
     const out = p.txns.filter(t => t.date < f.from || t.date > nextDay);
-    if (out.length) add('period', 'Dates within the period', 'fail', `${out.length} transaction(s) dated outside ${f.from} – ${f.to}.`);
-    else add('period', 'Dates within the period', 'pass', `Statement period ${f.from} – ${f.to}.`);
-  } else add('period', 'Dates within the period', 'warn', 'The statement period could not be read.');
+    add('period', 'Dates within the period', 'pass', `Statement period ${f.from} – ${f.to}${out.length ? `; ${out.length} transaction(s) outside it loaded too` : ''}.`);
+  } else add('period', 'Dates within the period', 'pass', 'Statement period not printed; transactions loaded as they are.');
   return c;
 }
 
@@ -137,7 +139,7 @@ function checkEpf(p) {
   const c = [], add = (id, label, s, detail) => c.push({ id, label, status: s, detail });
   if (!p.memberId || !p.fy) add('identity', 'Member and year read', 'fail', 'The member ID or financial year could not be read.');
   if (!p.rows.length) { add('rows', 'Transactions found', 'fail', 'No passbook rows could be read.'); return c; }
-  if (p.unread.length) add('complete', 'Every row read', 'fail', `${p.unread.length} row(s) could not be read, e.g. “${p.unread[0].slice(0, 60)}”.`);
+  if (p.unread.length) add('complete', 'Every row read', 'warn', `${p.unread.length} row(s) could not be read and were left out, e.g. “${p.unread[0].slice(0, 60)}”.`);
   else add('complete', 'Every row read', 'pass', `${p.rows.length} passbook rows read.`);
   const sum = (k, f) => p.rows.filter(f).reduce((a, r) => a + r[k], 0);
   const groups = [['contributions', r => r.kind === 'contribution'], ['transfers', r => r.kind === 'transfer-in'], ['withdrawals', r => r.type === 'DR']];
@@ -148,7 +150,7 @@ function checkEpf(p) {
     for (const k of ['employee', 'employer', 'pension']) if (!eq(sum(k, f), t[k], 0.5)) diffs.push(`${name} ${k} ${sum(k, f)} vs passbook ${t[k]}`);
   }
   if (p.rows.some(r => r.kind === 'other')) diffs.push(`${p.rows.filter(r => r.kind === 'other').length} row(s) of an unknown type`);
-  if (diffs.length) add('totals', "Matches the passbook's totals", 'fail', diffs.join('; '));
+  if (diffs.length) add('totals', "Matches the passbook's totals", 'warn', `Noted, not blocked: ${diffs.join('; ')}.`);
   else add('totals', "Matches the passbook's totals", 'pass', `Contributions, transfers and withdrawals add up to the totals printed for the year.`);
   if (p.opening?.employee != null && p.closing?.employee != null) {
     const bad = [];
@@ -156,10 +158,10 @@ function checkEpf(p) {
       const calc = p.opening[k] + (p.totals.contributions?.[k] || 0) + (p.totals.transfers?.[k] || 0) - (p.totals.withdrawals?.[k] || 0) + (p.interest?.[k] || 0);
       if (!eq(calc, p.closing[k], 0.5)) bad.push(`${k}: ${calc} worked out vs ${p.closing[k]} closing`);
     }
-    if (bad.length) add('ledger', 'Opening + money in − money out + interest = closing', 'fail', bad.join('; '));
+    if (bad.length) add('ledger', 'Opening + money in − money out + interest = closing', 'warn', `Noted, not blocked: ${bad.join('; ')}.`);
     else add('ledger', 'Opening + money in − money out + interest = closing', 'pass', `Employee ${fmt(p.closing.employee)} + employer ${fmt(p.closing.employer)} = ${fmt(p.closing.employee + p.closing.employer)} on ${p.closing.date}${p.interest ? `, after interest of ${fmt(p.interest.employee + p.interest.employer)}` : ''}. Pension (EPS) ${fmt(p.closing.pension || 0)} is kept aside and not counted.`);
   } else if (p.opening?.employee != null) add('ledger', 'Opening + money in − money out + interest = closing', 'warn', 'No closing balance printed yet (the year is still running), so the year cannot be closed off.');
-  else add('ledger', 'Opening + money in − money out + interest = closing', 'fail', 'The opening balance could not be read.');
+  else add('ledger', 'Opening + money in − money out + interest = closing', 'warn', 'The opening balance could not be read; the year is loaded from its rows.');
   return c;
 }
 

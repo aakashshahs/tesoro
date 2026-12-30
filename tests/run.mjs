@@ -59,13 +59,13 @@ console.log('Reading & reconciliation');
   t('one extra day after the period passes', one.res.status === 'pass', JSON.stringify(one.res.checks.filter(c => c.status !== 'pass')));
   t('the extra day is explained, not hidden', /next day/.test(one.res.checks.find(c => c.id === 'summary').detail) && one.built.txns.length === 9);
   const two = await run(makeStatement(L, { tamper: extraRow('02/05/26') }));
-  t('two days past the period still fails', two.res.status === 'fail');
+  t('entries two days past the period are loaded too (owner rule)', two.res.status !== 'fail' && two.built.txns.length === 9);
   const base = await run(makeStatement(L));
   const partialBal = makeStatement(L)[9][6];   // balance after the first of two payments on 10 Apr: an earlier file that stopped mid-day
   const cont = await run(makeStatement(L), [], [{ balance_date: '2026-04-10', balance: partialBal }]);
   t('a day the earlier file only partly covered is not a clash', st(cont.res, 'continuity') === 'pass', JSON.stringify(cont.res.checks.find(c => c.id === 'continuity')));
   const wrong = await run(makeStatement(L), [], [{ balance_date: '2026-04-10', balance: 12345 }]);
-  t('a real balance clash still fails', st(wrong.res, 'continuity') === 'fail');
+  t('a balance clash with an earlier import is noted, not blocked', st(wrong.res, 'continuity') === 'warn');
   t('the extra day is not saved as a day-end balance (it may be a part day)', one.res.eod['2026-05-01'] === undefined && one.res.eod['2026-04-27'] != null);
   const later = await run(makeStatement(L, { tamper: extraRow('01/05/26') }), [], [{ balance_date: '2026-05-01', balance: 999999 }]);
   t('a full-day balance saved from the next statement does not clash with the part day', st(later.res, 'continuity') === 'pass', JSON.stringify(later.res.checks.find(c => c.id === 'continuity')));
@@ -81,10 +81,10 @@ console.log('Reading & reconciliation');
 { const { res } = await run(makeStatement(L, { tamper: rows => { rows[9][0] = '1O/04/26'; } }));
   t('an unreadable row inside the statement fails completeness', st(res, 'complete') === 'fail'); }
 { const { res } = await run(makeStatement(L, { summary: false }));
-  t('no summary block → warning, not silent pass', st(res, 'summary') === 'warn'); }
+  t('no summary block is fine', st(res, 'summary') === 'pass'); }
 { const noBal = makeStatement(L).map(r => r.slice(0, 6));
   const { res } = await run(noBal);
-  t('no balance column → warning', st(res, 'chain') === 'warn'); }
+  t('no balance column is fine', st(res, 'chain') === 'pass'); }
 { const first = await run(makeStatement(L));
   const stored = Object.entries(first.res.eod).map(([balance_date, balance]) => ({ balance_date, balance }));
   const L2 = [['01/05/26', 'UPI-BLINKIT-BLINKIT@HDFCBANK-HDFC0000001-1-UPI', 640, 0]];
@@ -93,7 +93,7 @@ console.log('Reading & reconciliation');
   const gap = await run(makeStatement(L2, { opening: first.res.closing - 5000, from: '01/05/26', to: '31/05/26' }), [], stored);
   t('a gap between statements is flagged', st(gap.res, 'continuity') === 'warn');
   const overlap = await run(makeStatement(L), [], stored.map(s => ({ ...s, balance: s.balance + 1 })));
-  t('overlapping days that disagree fail', st(overlap.res, 'continuity') === 'fail'); }
+  t('overlapping days that disagree are noted, not blocked', st(overlap.res, 'continuity') === 'warn'); }
 
 console.log('Dates & amounts');
 t('dd/mm/yy', parseDate('05/04/26') === '2026-04-05'); t('dd-Mon-yyyy', parseDate('09-Dec-2026') === '2026-12-09');
@@ -198,14 +198,15 @@ console.log('SSY interest');
   t('card: paise the bank drops are explained, not hidden', /paise/.test(c1.res.checks.find(c => c.id === 'summary').detail));
   t('card: closing owed kept to the paisa', c1.res.closing === 1250.06);
   t('card: a missing row fails', (await runCard(card({ drop: 1 }))).res.status === 'fail');
-  t('card: summary that does not add up fails', (await runCard(card({ summaryTotal: '1,450.00' }))).res.status === 'fail');
+  t('card: a small summary difference is noted, not blocked', (await runCard(card({ summaryTotal: '1,450.00' }))).res.status === 'warn');
+  t('card: a big summary difference still blocks', (await runCard(card({ summaryTotal: '5,450.00' }))).res.status === 'fail');
   { const nd = await runCard(card({ nextDay: true }));
     t('card: entry from the day after the statement date passes', nd.res.status === 'pass', JSON.stringify(nd.res.checks.filter(c => c.status !== 'pass')));
     t('card: closing owed still from the summary', nd.res.closing === 1250.06); }
-  t('card: transaction two days after statement date fails', (await runCard(card({ late: true }))).res.checks.find(c => c.id === 'period').status === 'fail');
+  t('card: transaction after the statement date is loaded too', (await runCard(card({ late: true }))).res.checks.find(c => c.id === 'period').status === 'pass');
   t('card: gap to previous statement warns', (await runCard(card(), { stored: [{ balance_date: '2025-09-23', balance: 5 }] })).res.checks.find(c => c.id === 'continuity').status === 'warn');
   t('card: continues from previous statement passes', (await runCard(card(), { stored: [{ balance_date: '2025-09-23', balance: 1000.06 }] })).res.checks.find(c => c.id === 'continuity').status === 'pass');
-  t('card: same statement re-imported with different total fails', (await runCard(card(), { stored: [{ balance_date: '2025-10-23', balance: 99 }] })).res.checks.find(c => c.id === 'continuity').status === 'fail');
+  t('card: same statement re-imported with a different total is noted', (await runCard(card(), { stored: [{ balance_date: '2025-10-23', balance: 99 }] })).res.checks.find(c => c.id === 'continuity').status === 'warn');
 }
 
 // ---------- learning from your answers (category + tags per payee)
@@ -415,7 +416,7 @@ console.log('Family members');
   // nothing about one particular family may live in the app code
   const fs = await import('fs');
   const dir = new URL('../js/', import.meta.url);
-  const PERSONAL = /mishka|siona|savita|aakash/i;
+  const PERSONAL = new RegExp((process.env.TESORO_PRIVATE_NAMES || 'zz-no-names-set').split(',').map(s => s.trim()).filter(Boolean).join('|'), 'i');   // names to keep out of js/, from a private env var
   // app.js is updated by the integrator in the same release (icon map + placeholders); remove it from this list then.
   const PENDING_INTEGRATION = [];
   const offenders = [];
@@ -455,8 +456,9 @@ console.log('PDF and investment readers (made-up statements)');
   const a1 = R.parseAxisCard(axis());
   t('axis pdf: clean statement passes', a1.status === 'pass' && a1.txns.length === 3, JSON.stringify(a1.checks));
   t('axis pdf: merchant category kept apart from the name', a1.txns[0].description === 'SHOP ONE,CITY' && a1.txns[0].merchantCategory === 'DEPT STORES');
-  t('axis pdf: an extra purchase not in the summary fails', R.parseAxisCard(axis(['15/01/2026  SHOP THREE  DEPT STORES  50.00 Dr'])).status === 'fail');
-  t('axis pdf: a summary that does not add up fails', R.parseAxisCard(axis([], '1,600.00')).status === 'fail');
+  t('axis pdf: a small extra purchase is noted, not blocked', R.parseAxisCard(axis(['15/01/2026  SHOP THREE  DEPT STORES  50.00 Dr'])).status === 'warn');
+  t('axis pdf: a big unexplained purchase still blocks', R.parseAxisCard(axis(['15/01/2026  SHOP THREE  DEPT STORES  5,000.00 Dr'])).status === 'fail');
+  t('axis pdf: a small summary difference is noted', R.parseAxisCard(axis([], '1,600.00')).status === 'warn');
   // EPF passbook
   const epf = (closeEmp = '1,15,500') => ['Member Passbook', 'Establishment ID/Name  ABCDE0000001000 / MADE UP LTD', 'Member ID/Name  ABCDE00000010000012345 / A B', 'EPF Passbook [ Financial Year - 2025-2026 ]',
     'OB Int. Updated upto 31/03/2025  1,00,000  80,000  10,000', 'Apr-2025 01-05-2025  CR  Cont. for Due-Month 052025  50,000  15,000  6,000  4,750  1,250', 'May-2025 01-06-2025  CR  Cont. for Due-Month 062025  50,000  15,000  6,000  4,750  1,250',
@@ -468,7 +470,7 @@ console.log('PDF and investment readers (made-up statements)');
   t('epf: totals and opening + in + interest = closing pass', e1.status === 'pass', JSON.stringify(e1.checks));
   t('epf: transfer-in recognised, wrapped text joined', e1.rows.filter(r => r.kind === 'transfer-in').length === 1 && /TRANSFER IN/.test(e1.rows[2].particulars));
   t('epf: ledger leaves out the pension (EPS) share', R.epfLedger(e1).reduce((a, x) => a + x.amount, 0) === 115500 + 91700);
-  t('epf: a closing balance that does not add up fails', R.parseEpfPassbook(epf('1,15,600')).status === 'fail');
+  t('epf: a closing balance that does not add up is noted, the year still loads', R.parseEpfPassbook(epf('1,15,600')).status === 'warn');
   // NSDL CAS
   const cas = (badLine = false) => ['National Securities Depository Limited', 'NSDL ID: 100001234', 'Statement for the period from 01-Nov-2026 to 30-Nov-2026', 'YOUR CONSOLIDATED PORTFOLIO VALUE  3,600.00 | Summary',
     'In the Single Name of', 'MADE UP BROKER LIMITED', 'NSDL Demat Account  2  1,500.00', 'DP ID:IN300000 Client ID:11112222', 'OTHER BROKER LIMITED', 'CDSL Demat Account  1  1,000.00', 'DP ID:12000000 Client ID:33334444',

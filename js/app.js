@@ -1365,14 +1365,32 @@ async function commitImport({ account, fileName, built, check, map, vis }) {
   const bal = Object.entries(check.eod || {}).map(([balance_date, balance]) => ({ account_id: account.id, household_id: S.householdId, owner_id: me(), balance_date, balance, batch_id: batch.id }));
   for (let i = 0; i < bal.length; i += 500) await api.upsert('account_balances', bal.slice(i, i + 500), 'account_id,balance_date');
   if (map) { const upd = await api.update('accounts', account.id, { import_mapping: { ...map, visibility: vis || map.visibility || 'private' }, default_upi_mode: account.default_upi_mode || null }); Object.assign(acct(account.id), upd); }
-  const warns = check.checks.filter(c => c.status === 'warn');
-  if (warns.length) await notify(warns.map(w => ({ kind: 'import', severity: 'warn', title: `${account.name}: ${w.label}`, body: `${fileName} — ${w.detail}`, fingerprint: `import:${account.id}:${check.from}:${check.to}:${w.id}` })));
+  // Small differences are written to Activity only — no Inbox question (owner's rule). A file that was blocked
+  // earlier and now loads closes its old "not imported" question.
+  await closeImportQuestions(fileName);
   return { n: inserted.length, batch };
 }
 const checksCard = check => `<div class="card" style="margin-top:0"><div class="card-head"><h2>Reconciliation</h2><span class="badge" style="${check.status === 'fail' ? 'background:color-mix(in srgb,var(--bad) 15%,transparent);color:var(--bad)' : check.status === 'warn' ? 'background:color-mix(in srgb,var(--warn) 18%,transparent);color:var(--warn)' : 'background:var(--accent-soft);color:var(--accent-ink)'}">${check.status === 'fail' ? 'Blocked' : check.status === 'warn' ? 'Check warnings' : 'All checks passed'}</span></div>
   <div class="list">${check.checks.map(c => `<div class="row" style="cursor:default">${tile(c.status === 'pass' ? 'circle-check' : c.status === 'warn' ? 'alert-triangle' : 'x', c.status === 'pass' ? '--c-mint' : c.status === 'warn' ? '--c-amber' : '--c-rose', 'sm')}<div class="mid"><span class="t1">${esc(c.label)}</span><span class="t2" style="white-space:normal">${esc(c.detail)}</span></div></div>`).join('')}</div>
   ${check.status === 'fail' ? `<p class="small bad" style="margin-top:10px">${icon('lock', 14)} Nothing was saved. A statement must pass every check before it's imported, so your numbers stay exact. Send me this file and I'll fix the reader.</p>` : ''}</div>`;
 
+/** Money sent to or received from one of your own accounts (its number ends in that account's last 4 digits)
+ *  is a Self transfer on this side — the spending is counted where the money is finally spent. */
+function markOwnTransfers(txns, account) {
+  const selfId = S.categories.find(c => c.name === 'Self transfer')?.id;
+  const mine = myAccounts().filter(a => a.id !== account.id && a.type === 'bank' && a.last4);
+  if (!selfId || !mine.length) return;
+  for (const t of txns) {
+    const nums = String(t.description || '').match(/\d{9,18}/g) || [];
+    if (nums.some(n => mine.some(a => n.endsWith(a.last4))) && /TRANSFER|IB FUNDS|NEFT|IMPS|RTGS|UPI|SI\b|TPT/i.test(t.description || '')) {
+      t.category_id = selfId; t.needs_review = false; t.review_reason = null;
+    }
+  }
+}
+async function closeImportQuestions(fileName) {
+  const open = await api.select('notifications', { eq: { owner_id: me(), status: 'open', kind: 'import' } }).catch(() => []);
+  for (const n of open.filter(n => n.severity === 'warn' || (fileName && String(n.fingerprint || '').endsWith(':' + fileName)))) await api.update('notifications', n.id, { status: 'resolved', resolved_at: new Date().toISOString() });
+}
 /** Creates or updates notifications (one per fingerprint; a resolved one is not reopened). */
 async function notify(list) {
   if (!list.length) return;
@@ -1394,6 +1412,7 @@ async function notify(list) {
  */
 async function runReconciliation() {
   const finish = aStart('reconciler', 'Full sweep of all saved data');
+  await closeImportQuestions(null).catch(() => {});   // old 'small difference' questions are no longer asked
   const [txns, batches, holdings, htx, notes] = await Promise.all([
     api.select('transactions', { order: ['txn_date', true] }),
     api.select('import_batches', { eq: { owner_id: me() } }),
@@ -1423,7 +1442,10 @@ async function runReconciliation() {
   const tp = pairTransfers(outs, credits, coverage);
   report.transfers = { matched: tp.matched.length, unmatched: tp.unmatched.length, notLoaded: tp.notLoaded.length };
   tp.unmatched.forEach(o => found.push({ kind: 'transfer', severity: 'question', title: `Transfer of ${fmt(o.amount)} on ${dLabel(o.txn_date)} not found in the other account`, body: `${acct(o.account_id)?.name || 'An account'} sent ${fmt(o.amount)} as a self transfer, but no matching credit appears in your other loaded accounts within 3 days. Where did it go?`, ref: { txn: o.id }, fingerprint: `transfer:${o.id}` }));
-  const relabel = tp.matched.filter(([, c]) => c.category_id !== selfId).map(([, c]) => c.id);
+  // a credit that pairs exactly with money you sent from your own account is that same money arriving: label it
+  // Self transfer on both sides automatically, so it is neither income nor spending (owner's rule, 31 Dec 2026)
+  for (const [o, c] of tp.matched) for (const t of [o, c]) if (t.category_id !== selfId && selfId) { await api.update('transactions', t.id, { category_id: selfId, needs_review: false, review_reason: null }); t.category_id = selfId; }
+  const relabel = [];
   if (relabel.length) found.push({ kind: 'transfer-label', severity: 'question', title: `${relabel.length} incoming transfer${relabel.length > 1 ? 's' : ''} match money you sent yourself`, body: 'They pair exactly (same amount, within 3 days) with self transfers from your other account. Mark them as Self transfer so they are not counted as income?', ref: { ids: relabel }, fingerprint: `transfer-label:${relabel.length}:${relabel[0]}` });
   aEmit('reconciler', 'Self transfers on both sides', { level: tp.unmatched.length ? 'question' : 'pass', detail: `${tp.matched.length} paired · ${tp.unmatched.length} unpaired · ${tp.notLoaded.length} other side not loaded yet` });
   // 2b. Credit card bills: every payment leaving a bank account must arrive on a card statement, and every payment a card received must have left a bank account
@@ -1532,6 +1554,7 @@ async function processFile({ file, name, where, res, askBy, after = null, dryRun
   }
   const built = await aStep('loader', 'Turn rows into transactions', async () => {
     const b = await buildTransactions(rows, h, map, { account, rules: S.rules, categories: S.categories, members: S.familyMembers, visibility: map.visibility || 'private', householdId: S.householdId });
+    markOwnTransfers(b.txns, account);
     const rv = b.txns.filter(t => t.needs_review).length;
     return aRep(b, 'pass', `${b.txns.length} transactions · ${b.txns.length - rv} categorised · ${rv} to ask you`);
   }, { file: F, stage: 'parse' });
@@ -1540,7 +1563,7 @@ async function processFile({ file, name, where, res, askBy, after = null, dryRun
   for (const c of check.checks) { aEmit('reconciler', c.label, { level: c.status, detail: c.detail, file: F, stage: 'prove' }); aCount('reconciler', c.status); }
   // Columns read automatically are only trusted when the bank's own numbers prove them right.
   const proof = check.checks.find(c => c.id === (id.kind === 'credit_card' ? 'summary' : 'chain'));
-  if (check.status === 'fail' || (auto && proof?.status !== 'pass')) {
+  if (check.status === 'fail' || (auto && proof?.status === 'fail')) {
     const why = check.checks.filter(c => c.status === 'fail' || (auto && c === proof)).map(c => `${c.label}: ${c.detail}`).join(' · ');
     res.errors.push(`${where}: BLOCKED — ${why}`);
     done(`Blocked ${name} — nothing saved`, 'fail');
@@ -2036,7 +2059,7 @@ function screenMore(main) {
         <div class="row" data-sw="wife@demo">${tile('user', '--c-rose', 'sm')}<div class="mid"><span class="t1">View as “Wife”</span><span class="t2">Check what's private vs shared</span></div></div>
         <div class="row" id="reset">${tile('refresh', '--c-gray', 'sm')}<div class="mid"><span class="t1">Reset demo data</span></div></div></div>` : ''}
       <button class="btn danger block" id="out" style="margin-top:22px">${icon('logout', 18)}Sign out</button>
-      <p class="tiny muted" style="text-align:center;margin-top:12px">${APP_NAME} v2.3 · ${isDemo ? 'demo mode' : 'connected'}</p>
+      <p class="tiny muted" style="text-align:center;margin-top:12px">${APP_NAME} v2.4 · ${isDemo ? 'demo mode' : 'connected'}</p>
     </div></div>`;
   loadIdentities(main);
   if ($('#folder-card', main)) loadFolderCard(main);
