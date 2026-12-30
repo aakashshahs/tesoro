@@ -34,3 +34,13 @@ A **reader** turns one kind of statement (one bank × one kind of account × one
 7. Run `node tests/run.mjs` (all pass) and the private real-sample check (all proof checks pass).
 8. Mark the registry entry `verified: { on, sample }`. Bump the version in `sw.js` and the More page.
 9. Delete the working copy of the real sample.
+
+## Added 30–31 Dec 2026
+| Reader | Kind | Format | Proof |
+|---|---|---|---|
+| axis-card-pdf | Axis Bank credit card | PDF (pdf.js, on the device) | previous − payments − credits + purchases + cash + charges = total due; transactions add to the summary |
+| hdfc-ssy | Sukanya Samriddhi (HDFC Bank) | XLS | running balance + bank summary (same as savings); saved to Investments, not spending |
+| epfo-passbook | EPF member passbook | PDF | rows add to the yearly totals; opening + contributions + transfers − withdrawals + interest = closing (employee + employer; EPS pension kept aside) |
+| nsdl-cas | NSDL CAS | PDF | units × price = value on every line; each account adds to its total and the summary page; grand total = portfolio value |
+
+PDF text is rebuilt into lines by `js/pdftext.js`; the parsers in `js/investreaders.js` are pure and tested with made-up statements in `tests/run.mjs`.

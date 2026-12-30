@@ -24,7 +24,8 @@ export function fromFileName(fileName) {
   const inst = BANKS.find(([, rx]) => rx.test(n));
   const isCard = /\b(credit\s*card|cc|card)\b/i.test(n);
   const sub = /\bcurrent\b|\bca\b/i.test(n) ? 'Current' : /\b(salar(y|ied)|savings?|sb)\b/i.test(n) ? 'Savings' : null;
-  const kind = isCard ? 'credit_card' : (sub || /\b(acct|account|a c|statement of account)\b/i.test(n)) ? 'bank' : null;
+  const isSsy = /\b(ssy|sukanya)\b/i.test(n);
+  const kind = isSsy ? 'ssy' : isCard ? 'credit_card' : (sub || /\b(acct|account|a c|statement of account)\b/i.test(n)) ? 'bank' : null;
   // last 4 only when it is clearly an account/card number: after masking (XXXX1234, ****1234) or after "acct/account/card/ending/no"
   const m = n.match(/[X*x#]{2,}\s?(\d{4})(?!\d)/) || n.match(/\b(?:acct|account|a c|card|ending|no)\s*(?:no)?\s*(\d{4})(?!\d)/i);
   return { institution: inst ? inst[0] : null, kind, sub, last4: m ? m[1] : null };
@@ -37,7 +38,7 @@ export function fromContent(rows, headerIdx = -1) {
   const foot = headerIdx >= 0 ? rows.slice(headerIdx + 1).filter(r => !(r || []).some(c => /\b\d{1,2}[\/\-.]\d{1,2}[\/\-.]\d{2,4}\b/.test(String(c ?? '')))).map(r => (r || []).join(' ')).join('\n') : '';
   const inst = BANKS.find(([, rx]) => rx.test(top)) || BANKS.find(([, rx]) => rx.test(foot));
   const card = top.match(CARD_RX), acc = top.match(ACC_RX);
-  const kind = card ? 'credit_card' : acc ? 'bank' : (/credit\s*card/i.test(top) ? 'credit_card' : null);
+  const kind = /sukanya|\bSSY\b/i.test(top) ? 'ssy' : card ? 'credit_card' : acc ? 'bank' : (/credit\s*card/i.test(top) ? 'credit_card' : null);
   const sub = /\bcurrent\s*(account|a\/c)\b/i.test(top) ? 'Current' : /\bsavings?\s*(account|a\/c)\b/i.test(top) ? 'Savings' : null;
   return { institution: inst ? inst[0] : null, kind, sub, last4: card ? last4of(card[1]) : acc ? last4of(acc[1]) : null };
 }
@@ -46,12 +47,14 @@ export function identifyStatement(rows, fileName = '', headerIdx = -1) {
   const a = fromContent(rows, headerIdx), b = fromFileName(fileName);
   const conflicts = [];
   const pick = (k, label, show = v => v) => {
+    // An SSY account is held at a bank: "bank account" in one place and "SSY" in the other agree.
+    if (k === 'kind' && [a[k], b[k]].sort().join() === 'bank,ssy') return 'ssy';
     if (a[k] && b[k] && a[k] !== b[k]) { conflicts.push(`${label}: the statement says ${show(a[k])}, the file name says ${show(b[k])}`); return null; }
     return a[k] || b[k] || null;
   };
   const id = {
     institution: pick('institution', 'Bank'),
-    kind: pick('kind', 'Type', v => v === 'credit_card' ? 'credit card' : 'bank account'),
+    kind: pick('kind', 'Type', v => v === 'credit_card' ? 'credit card' : v === 'ssy' ? 'SSY account' : 'bank account'),
     sub: a.sub || b.sub || null,   // savings/current is only used to name a new account
     last4: pick('last4', 'Number', v => '··' + v),
   };

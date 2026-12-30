@@ -11,7 +11,7 @@ Your data sits in your own free Supabase database. Each person's private expense
 - Auto-categorisation using built-in Indian merchant keywords plus rules it learns when you fix a category.
 - Dashboards: monthly total, change vs last month, projected month-end total, category doughnut, payment-mode split, day-by-day, a 6-month trend, top merchants, recurring payments and subscriptions, and budget alerts.
 - Investments: stocks, mutual funds, FD, PPF, EPF, NPS, Sukanya Samriddhi, gold, real estate and other. Each investment has a family member and a platform. Both of you can see all investments.
-- **Tags** on any expense or investment (e.g. #goa2026, #mishka) and a **Search** screen across every date: expenses, income and investments, with bulk tagging.
+- **Tags** on any expense or investment (e.g. #goa2026, #school) and a **Search** screen across every date: expenses, income and investments, with bulk tagging.
 - Export to CSV. Works offline once loaded (the app screens only; your data needs internet).
 
 **Coming next:** PDF and password-protected PDF statements; Zerodha / HDFC Sec / ICICI Direct / Religare holdings import; mutual fund CAS; EPF passbook; Account Aggregator (direct bank fetch).

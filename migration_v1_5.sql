@@ -51,8 +51,7 @@ language sql security definer set search_path = public as $$
     (hid, 'Household supplies', 'Household', 'expense', false, 15),
     (hid, 'Groceries & food supplies', 'Food', 'expense', false, 20),
     (hid, 'Dining out & delivery', 'Food', 'expense', false, 21),
-    (hid, 'School fees – Mishka', 'Education', 'expense', false, 30),
-    (hid, 'School fees – Siona', 'Education', 'expense', false, 31),
+    (hid, 'School fees', 'Education', 'expense', false, 30),
     (hid, 'Classes & activities', 'Education', 'expense', false, 32),
     (hid, 'Books & supplies', 'Education', 'expense', false, 33),
     (hid, 'Clothes & accessories', 'Lifestyle', 'expense', false, 40),
@@ -75,8 +74,7 @@ language sql security definer set search_path = public as $$
     (hid, 'Dividends', 'Income', 'income', false, 102),
     (hid, 'Interest', 'Income', 'income', false, 103),
     (hid, 'Refunds & cashback', 'Income', 'income', false, 104),
-    (hid, 'Gifts – Mishka', 'Income', 'income', false, 105),
-    (hid, 'Gifts – Siona', 'Income', 'income', false, 106),
+    (hid, 'Gifts received', 'Income', 'income', false, 105),
     (hid, 'Other income', 'Income', 'income', false, 107),
     (hid, 'Sukanya Samriddhi', 'Investments', 'investment', true, 110),
     (hid, 'Mutual fund SIP', 'Investments', 'investment', true, 111),
@@ -106,8 +104,7 @@ from (values
   ('Household supplies', 'Household', 'expense', 15),
   ('Groceries & food supplies', 'Food', 'expense', 20),
   ('Dining out & delivery', 'Food', 'expense', 21),
-  ('School fees – Mishka', 'Education', 'expense', 30),
-  ('School fees – Siona', 'Education', 'expense', 31),
+  ('School fees', 'Education', 'expense', 30),
   ('Classes & activities', 'Education', 'expense', 32),
   ('Books & supplies', 'Education', 'expense', 33),
   ('Clothes & accessories', 'Lifestyle', 'expense', 40),
@@ -130,8 +127,7 @@ from (values
   ('Dividends', 'Income', 'income', 102),
   ('Interest', 'Income', 'income', 103),
   ('Refunds & cashback', 'Income', 'income', 104),
-  ('Gifts – Mishka', 'Income', 'income', 105),
-  ('Gifts – Siona', 'Income', 'income', 106),
+  ('Gifts received', 'Income', 'income', 105),
   ('Other income', 'Income', 'income', 107),
   ('Sukanya Samriddhi', 'Investments', 'investment', 110),
   ('Mutual fund SIP', 'Investments', 'investment', 111),
@@ -229,34 +225,7 @@ drop policy if exists htx_all on holding_txns;
 create policy htx_all on holding_txns for all using (is_member(household_id)) with check (is_member(household_id));
 alter table holdings add column if not exists opened_on date;
 
--- your answers as starter rules
-insert into category_rules (household_id, match_text, category_id)
-select c.household_id, r.match_text, c.id
-from (values
-  ('savita sunil kadam', 'Household help'),
-  ('kadamsavita203', 'Household help'),
-  ('chetan sitaram vaje', 'Household help'),
-  ('vaje chetan sitaram', 'Household help'),
-  ('chetanvaje18121999', 'Household help'),
-  ('ois malad', 'School fees – Mishka'),
-  ('05012470109002', 'Self transfer'),
-  ('55100000381030', 'Sukanya Samriddhi'),
-  ('55100001834441', 'Sukanya Samriddhi'),
-  ('smita ashok shah', 'Family transfer'),
-  ('avani bhansali', 'Family transfer'),
-  ('avani aakash shah', 'Family transfer'),
-  ('ashok vadilal shah', 'Family transfer'),
-  ('avshah885', 'Family transfer'),
-  ('50100817218962', 'Family transfer'),
-  ('sagar ashok shah', 'Family transfer'),
-  ('pritam jewellers', 'Gold'),
-  ('011870768997', 'Salary'),
-  ('cotecna inspection', 'Salary'),
-  ('50200021824352', 'Reimbursements'),
-  ('rock avenue plot', 'Building & society')
-) as r(match_text, cat_name)
-join categories c on c.name = r.cat_name
-on conflict (household_id, match_text) do nothing;
+-- (Personal starter rules were removed from this public file. Rules are learnt in the app from your answers.)
 
 -- ---------------------------------------------------------------------
 -- Table permissions for signed-in users (newer Supabase projects don't add

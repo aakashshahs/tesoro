@@ -15,8 +15,14 @@ export const READERS = [
     verified: { on: '2026-12-30', sample: 'Savings account statement, 342 rows' } },
   { id: 'hdfc-card', institution: 'HDFC Bank', kind: 'credit_card', formats: ['xls', 'xlsx'], proof: 'card-summary',
     verified: { on: '2026-12-30', sample: 'Credit card monthly statement' } },
-  // Received, not built yet — files wait in the folder until verified.
-  { id: 'axis-card-pdf', institution: 'Axis Bank', kind: 'credit_card', formats: ['pdf'], proof: 'card-summary', verified: null, status: 'sample received' },
+  { id: 'axis-card-pdf', institution: 'Axis Bank', kind: 'credit_card', formats: ['pdf'], proof: 'card-summary',
+    verified: { on: '2026-12-30', sample: 'Axis credit card monthly statement (PDF)' } },
+  { id: 'hdfc-ssy', institution: 'HDFC Bank', kind: 'ssy', formats: ['xls', 'xlsx', 'csv'], proof: 'chain',
+    verified: { on: '2026-12-30', sample: 'Sukanya Samriddhi account statements, 2 accounts' } },
+  { id: 'epfo-passbook', institution: 'EPFO', kind: 'epf', formats: ['pdf'], proof: 'ledger',
+    verified: { on: '2026-12-30', sample: 'EPF member passbook, one financial year' } },
+  { id: 'nsdl-cas', institution: 'NSDL', kind: 'cas', formats: ['pdf'], proof: 'holdings',
+    verified: { on: '2026-12-30', sample: 'NSDL CAS: NSDL + CDSL demat, mutual fund folios (single and joint)' } },
 ];
 
 export const readerFor = id => READERS.find(r => r.verified && r.institution === id.institution && r.kind === id.kind) || null;

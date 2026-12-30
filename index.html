@@ -21,7 +21,7 @@
     // If the app has not started after 8 s, find which file is missing and say so (instead of "Loading…" forever).
     setTimeout(async () => {
       const splash = document.querySelector('#app .splash'); if (!splash) return;
-      const files = ['js/app.js','js/backend.js','js/config.js','js/import.js','js/categorize.js','js/reconcile.js','js/ssy.js','js/identify.js','js/readers.js','js/agents.js','js/periods.js','js/metrics.js','js/ui.js','js/members.js','js/onboarding.js','js/icons.js','js/voice.js','js/folder.js','css/app.css','vendor/supabase.js','vendor/chart.umd.min.js','vendor/xlsx.full.min.js'];
+      const files = ['js/app.js','js/backend.js','js/config.js','js/import.js','js/categorize.js','js/reconcile.js','js/ssy.js','js/identify.js','js/readers.js','js/agents.js','js/periods.js','js/metrics.js','js/ui.js','js/members.js','js/onboarding.js', 'js/notes.js','js/pdftext.js','js/investreaders.js','vendor/pdf.min.mjs','js/icons.js','js/voice.js','js/folder.js','css/app.css','vendor/supabase.js','vendor/chart.umd.min.js','vendor/xlsx.full.min.js'];
       const missing = [];
       for (const f of files) { try { const r = await fetch(f, { cache: 'no-store' }); if (!r.ok) missing.push(f); } catch { missing.push(f); } }
       splash.innerHTML = '<span class="brand-mark">₹</span>' + (missing.length

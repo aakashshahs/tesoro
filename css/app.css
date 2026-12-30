@@ -558,3 +558,7 @@ table.preview td.n { text-align: right; white-space: nowrap; font-weight: 650; }
   .period .seg.scroll { display: grid; grid-template-columns: repeat(3, 1fr); overflow: visible; gap: 2px; }
   .period .seg.scroll button { flex: none; min-width: 0; padding-left: 4px; padding-right: 4px; }
 }
+.q-hint { margin: 6px 2px 0; }
+.q-confirm { margin: 12px 0 0; padding: 12px 14px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--line); }
+.q-choices { display: flex; flex-wrap: wrap; gap: 8px; }
+.q-choices .btn { white-space: normal; text-align: left; height: auto; min-height: 36px; }

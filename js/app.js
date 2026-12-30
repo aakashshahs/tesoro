@@ -3,8 +3,11 @@ import { readRows, detectHeader, guessMapping, buildTransactions } from './impor
 import { parseNarration, payeeKey, categorize } from './categorize.js';
 import { checkStatement, possibleDuplicates, pairTransfers } from './reconcile.js';
 import { ssyVerify } from './ssy.js';
-import { identifyStatement, matchAccount, isVerified, accountNameFor } from './identify.js';
+import { identifyStatement, matchAccount, isVerified, accountNameFor, fromFileName } from './identify.js';
+import { pdfLines } from './pdftext.js';
+import { identifyPdf, parseAxisCard, parseEpfPassbook, parseNsdlCas, epfLedger } from './investreaders.js';
 import { RELATIONS, parseNicknames, memberLabel } from './members.js';
+import { interpretNote } from './notes.js';
 import { renderOnboarding, emptyOnboardingState, validateStep, memberRows, onboardingSteps } from './onboarding.js';
 import { READERS, kindLabel, readerFor } from './readers.js';
 import { PERIOD_TYPES, periodRange, stepAnchor, comparisonRange, monthsBetween, addMonths, fyOf, fyLabel } from './periods.js';
@@ -913,6 +916,8 @@ const QUESTION_KINDS = {
     { v: 'upload', l: "I'll add the statement to the TESORO folder", keep: true }, { v: 'checking', l: "I'll check with the bank", keep: true }, { v: 'correct', l: "I've checked — the bank's figure is right" }, { v: 'no-statement', l: "I don't have that statement" }] },
   import: { label: 'Statement not imported', ask: 'What would you like to do with this file?', options: [
     { v: 'fresh', l: "I'll download a fresh copy into the folder", keep: true }, { v: 'ignore', l: 'Ignore this file' }] },
+  newhold: { label: 'New holding from a statement', ask: 'Is it the same account as one you added by hand?', options: [
+    { v: 'different', l: "No — they're different accounts, keep both" }, { v: 'same', l: "Yes — I've deleted the hand-entered one" }] },
   premium: { label: 'Premium due', ask: 'Has this premium been paid?', options: [{ v: 'paid', l: 'Yes, paid' }, { v: 'not-yet', l: 'Not yet — remind me', keep: true }] },
   coverage: { label: 'Missing statement', ask: 'Can you add this statement?', options: [
     { v: 'upload', l: "I'll put it in the TESORO folder", keep: true }, { v: 'no-activity', l: 'No statement exists (no activity)' }, { v: 'not-available', l: "I can't get this statement" }] },
@@ -955,18 +960,20 @@ async function screenAlerts(main) {
       ${k.link ? `<button class="btn primary" data-link="${k.link}">${icon('tag', 16)}Answer in Review</button>` : `
       <div class="q-opts">${k.options.map(o => `<label class="q-opt"><input type="radio" name="q-${n.id}" value="${o.v}" ${o.cat ? 'data-cat' : ''}><span>${esc(o.l)}</span></label>`).join('')}</div>
       <select class="q-cat hidden">${catOptions()}</select>
-      <textarea class="q-note" rows="2" placeholder="Add a note (optional) — e.g. which account, or why"></textarea>
+      <textarea class="q-note" rows="2" placeholder="Or just write what happened — e.g. “this went to my SBI account”"></textarea>
+      <p class="tiny muted q-hint">Pick an answer, write a note, or both. Tesoro shows what it understood before changing anything.</p>
+      <div class="q-confirm hidden"></div>
       <div class="q-foot"><button class="btn primary" data-send>Send answer</button></div>`}
     </div>`; };
   main.innerHTML = head('Inbox', S.recon?.at ? `Checked ${new Date(S.recon.at).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}` : 'Questions and checks', `<button class="btn sm" id="run">${icon('refresh', 16)}Check again</button>`) + `
     <div class="q-summary">
       <div><b>${waiting.length}</b><span>waiting for you</span></div>
-      <div><b>${pending.length}</b><span>answered, waiting for data</span></div>
+      <div><b>${pending.length}</b><span>answered, waiting</span></div>
       <div><b>${answered.length}</b><span>answered</span></div>
     </div>
     ${waiting.length ? waiting.map(qCard).join('') : `<div class="card empty"><span class="tile" style="background:var(--accent-soft);color:var(--accent-ink)">${icon('circle-check', 26)}</span><h2>Nothing to answer</h2><p class="small">Every check passed, or you've answered everything.</p></div>`}
-    ${pending.length ? `<div class="section-title"><h2>Answered — waiting for data</h2></div><div class="list">${pending.map(n => `<div class="row" style="cursor:default;align-items:flex-start">${tile('clock-hour-4', '--c-sky', 'sm')}<div class="mid"><span class="t1" style="white-space:normal">${esc(n.title)}</span><span class="t2" style="white-space:normal;display:block">Your answer: ${esc(n.answer)}</span></div><button class="btn sm" data-reopen="${n.id}">Change</button></div>`).join('')}</div>` : ''}
-    ${answered.length ? `<div class="section-title"><h2>Recently answered</h2></div><div class="list">${answered.map(n => `<div class="row" style="cursor:default;align-items:flex-start">${tile('circle-check', '--c-mint', 'sm')}<div class="mid"><span class="t1" style="white-space:normal">${esc(n.title)}</span><span class="t2" style="white-space:normal;display:block">Your answer: ${esc(n.answer)}</span></div><button class="btn sm" data-undo="${n.id}">Undo</button></div>`).join('')}</div>` : ''}`;
+    ${pending.length ? `<div class="section-title"><h2>Answered — waiting</h2></div><div class="list">${pending.map(n => `<div class="row" style="cursor:default;align-items:flex-start">${tile('clock-hour-4', '--c-sky', 'sm')}<div class="mid"><span class="t1" style="white-space:normal">${esc(n.title)}</span><span class="t2" style="white-space:normal;display:block">${n.answer_choice === 'note' ? `Your note: “${esc(n.answer)}” — nothing changed yet. Pick an answer with Change, or tell Claude in chat: ${qId(n)} and your note.` : `Your answer: ${esc(n.answer)}`}</span></div><button class="btn sm" data-reopen="${n.id}">Change</button></div>`).join('')}</div>` : ''}
+    ${answered.length ? `<div class="section-title"><h2>Recently answered</h2></div><div class="list">${answered.map(n => `<div class="row" style="cursor:default;align-items:flex-start">${tile('circle-check', '--c-mint', 'sm')}<div class="mid"><span class="t1" style="white-space:normal">${esc(n.title)}</span><span class="t2" style="white-space:normal;display:block">${n.answer_choice === 'note' ? `Your note: “${esc(n.answer)}” — nothing changed yet. Pick an answer with Change, or tell Claude in chat: ${qId(n)} and your note.` : `Your answer: ${esc(n.answer)}`}</span></div><button class="btn sm" data-undo="${n.id}">Undo</button></div>`).join('')}</div>` : ''}`;
   $('#run', main).onclick = async e => { e.currentTarget.disabled = true; await guard(runReconciliation, 'Checked everything again'); screenAlerts(main); };
   $$('[data-link]', main).forEach(b => b.onclick = () => go(b.dataset.link));
   // Undo reopens the question (data changes such as a removed duplicate are not reversed here; they are re-asked if still relevant)
@@ -981,14 +988,46 @@ async function screenAlerts(main) {
     $$('input[type=radio]', card).forEach(r => r.onchange = () => { card.classList.add('chosen'); sel?.classList.toggle('hidden', !r.hasAttribute('data-cat')); });
     const send = $('[data-send]', card);
     if (!send) return;
-    send.onclick = async () => {
-      const r = $('input[type=radio]:checked', card);
-      if (!r) return toast('Pick one of the answers first', true);
-      const catId = r.hasAttribute('data-cat') ? sel.value : null;
-      if (r.hasAttribute('data-cat') && !catId) return toast('Choose what it was', true);
+    const box = $('.q-confirm', card), noteEl = $('.q-note', card), k = qKind(n);
+    const finish = async (choice, catId) => {
       send.disabled = true;
-      const ok = await guard(() => applyAnswer(n, r.value, $('.q-note', card).value.trim(), catId), 'Answer saved');
+      const ok = await guard(() => applyAnswer(n, choice, noteEl.value.trim(), catId), 'Answer saved');
       if (ok) { card.classList.add('done'); invalidate(); await guard(runReconciliation); screenAlerts(main); } else send.disabled = false;
+    };
+    const noteOnly = async () => {
+      send.disabled = true;
+      const ok = await guard(() => api.update('notifications', n.id, { answer_choice: 'note', answer: noteEl.value.trim(), answered_at: new Date().toISOString() }), 'Note saved — nothing was changed');
+      if (ok) screenAlerts(main); else send.disabled = false;
+    };
+    // Shows what Tesoro understood and lets you pick; nothing happens until a button is pressed.
+    const ask = (html, buttons) => {
+      box.innerHTML = `<p class="small" style="margin:0 0 10px">${html}</p><div class="q-choices">${buttons.map((b, i) => `<button type="button" class="btn sm ${i === 0 ? 'primary' : ''}" data-i="${i}">${esc(b.l)}</button>`).join('')}</div>`;
+      box.classList.remove('hidden');
+      $$('[data-i]', box).forEach(el => el.onclick = () => buttons[+el.dataset.i].go());
+      box.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+    };
+    const optOf = v => k.options.find(x => x.v === v);
+    const optLabel = (v, catId) => { const o = optOf(v); return o ? o.l + (o.cat && catId ? ` → ${cat(catId)?.name}` : '') : v; };
+    noteEl.oninput = () => box.classList.add('hidden');
+    send.onclick = async () => {
+      const r = $('input[type=radio]:checked', card), note = noteEl.value.trim();
+      if (!r && !note) return toast('Pick an answer or write a note', true);
+      const meant = note ? interpretNote(k.options, note, S.categories) : null;
+      const usable = m => m && !(optOf(m.v)?.cat && !m.categoryId);   // a "what was it" answer needs a category
+      const picked = r ? { v: r.value, isCat: r.hasAttribute('data-cat') } : null;
+      if (picked) picked.catId = picked.isCat ? (sel.value || meant?.categoryId || null) : null;
+      if (picked?.isCat && !picked.catId) return toast('Choose what it was, or name the category in your note', true);
+      if (!picked) {   // a note on its own
+        if (usable(meant)) return ask(`From your note, Tesoro will: <b>${esc(optLabel(meant.v, meant.categoryId))}</b>.`, [
+          { l: 'Yes, do that', go: () => finish(meant.v, meant.categoryId) }, { l: 'No — just save my note', go: noteOnly }]);
+        return ask(`Tesoro couldn't match your note to one of the answers, so it won't change anything. It will save your note and keep the question open. To get it applied, pick an answer, or tell Claude in chat: <b>${esc(qId(n))}</b> and your note.`, [
+          { l: 'Save my note', go: noteOnly }, { l: "I'll pick an answer", go: () => box.classList.add('hidden') }]);
+      }
+      if (meant && meant.v !== picked.v) return ask(`Your note sounds like <b>${esc(optLabel(meant.v, meant.categoryId))}</b>, but you picked <b>${esc(optLabel(picked.v, picked.catId))}</b>. Which should Tesoro do?`, [
+        ...(usable(meant) ? [{ l: optLabel(meant.v, meant.categoryId), go: () => finish(meant.v, meant.categoryId) }] : []),
+        { l: optLabel(picked.v, picked.catId), go: () => finish(picked.v, picked.catId) },
+        { l: 'Neither — just save my note', go: noteOnly }]);
+      finish(picked.v, picked.catId);
     };
   });
 }
@@ -1177,7 +1216,7 @@ function screenImport(main) {
         <div class="field-label">Statement file</div>
         <label class="drop" id="drop"><span class="tile">${icon('file-spreadsheet', 24)}</span><b>Tap to choose, or drop a file here</b><span class="small muted">CSV or Excel (.xls, .xlsx) from net banking</span><input type="file" id="file" accept=".csv,.xls,.xlsx,.txt,.pdf"></label>
         <div class="note">${icon('checks', 18)}<span>Uploading the same statement twice is safe — duplicates are skipped automatically.</span></div>
-        <p class="tiny muted" style="margin-top:12px">PDF and password-protected PDF statements, broker holdings, CAS and EPF passbook imports are coming next.</p>
+        <p class="tiny muted" style="margin-top:12px">PDF works for Axis card statements, EPF passbooks and the NSDL CAS; SSY statements are read too. Password-protected PDFs: save an unlocked copy first.</p>
       </div>` : `<div class="card empty"><span class="tile">${icon('building-bank', 26)}</span><h2>Add an account first</h2><p class="small" style="margin-bottom:14px">Add your bank accounts and credit cards, then import their statements.</p><button class="btn primary" id="add-acc">${icon('plus', 18)}Add account</button></div>`);
     $('#add-acc', main)?.addEventListener('click', () => accountSheet(null, () => screenImport(main)));
     $$('[data-acc]', main).forEach(b => b.onclick = () => { st.account = acct(b.dataset.acc); store('lastAcc', st.account.id); $$('[data-acc]', main).forEach(x => x.classList.toggle('on', x === b)); });
@@ -1192,6 +1231,13 @@ function screenImport(main) {
 
   const handleFile = async file => {
     st.file = file;
+    if (/\.pdf$/i.test(file.name) || /\b(ssy|sukanya)\b/i.test(file.name.replace(/[_\-.]+/g, ' '))) {
+      const res = { imported: 0, dupes: 0, files: 0, warned: 0, created: [], ask: [], needsSetup: [], unknown: [], unverified: [], pdf: [], errors: [], investments: [], oneOff: true }, askBy = {};
+      await guard(() => processFile({ file, name: file.name, where: file.name, res, askBy, prefer: st.account }));
+      if (Object.keys(askBy).length) res.errors.push(`Choose the card this statement belongs to above (${Object.values(askBy).map(x => idLabel(x.id)).join(', ')}) and upload it again — or put it in your TESORO folder.`);
+      invalidate(); folderResultSheet(res); refreshBadge();
+      return false;
+    }
     const rows = await guard(() => readRows(file));
     if (!rows || rows === true) return false;
     st.rows = rows; st.header = detectHeader(rows);
@@ -1444,10 +1490,10 @@ async function createAccountFor(id) {
 
 // Loads ONE statement: identify → reader → account → read → prove (file gate) → save.
 // Used by folder sync and by the test run on the Agents screen (dryRun: nothing is saved).
-async function processFile({ file, name, where, res, askBy, after = null, dryRun = false }) {
+async function processFile({ file, name, where, res, askBy, after = null, dryRun = false, prefer = null }) {
   const F = where;
   aEmit('loader', 'Found a file', { detail: where, file: F, stage: 'found' });
-  if (/\.pdf$/i.test(name)) { res.pdf.push(where); aEmit('loader', 'PDF waits for its reader', { level: 'warn', detail: 'PDF reading is being added', file: F, stage: 'identify' }); return; }
+  if (/\.pdf$/i.test(name)) return processPdf({ file, name, where, res, askBy, after, dryRun, F, prefer });
   const rows = await aStep('loader', 'Read the file', async () => { const r = await readRows(file); return aRep(r, 'pass', `${r.length} lines read on this device`); }, { file: F, stage: 'read' });
   const h = detectHeader(rows);
   const id = identifyStatement(rows, name, h);
@@ -1461,6 +1507,7 @@ async function processFile({ file, name, where, res, askBy, after = null, dryRun
   const both = id.source?.statement?.last4 && id.source?.fileName?.last4;
   aEmit('loader', `Identified ${idLabel(id)}`, { level: 'pass', detail: both ? 'file name and statement agree' : id.source?.statement?.last4 ? 'from the statement' : 'from the file name', file: F, stage: 'identify' });
   const rd = readerFor(id);
+  if (rd && id.kind === 'ssy') { aEmit('reader', `Reader ${rd.id}`, { level: 'pass', detail: `verified ${rd.verified.on} · proof: ${rd.proof}`, file: F, stage: 'reader' }); return importSsy({ id, rows, h, name, where, res, after, dryRun, F }); }
   if (!rd) { res.unverified.push({ where, label: idLabel(id) }); aEmit('reader', `No verified reader yet for ${idLabel(id)}`, { level: 'question', detail: 'The file waits. Send a sample to build one.', file: F, stage: 'reader' }); return; }
   aEmit('reader', `Reader ${rd.id}`, { level: 'pass', detail: `verified ${rd.verified.on} · proof: ${rd.proof}`, file: F, stage: 'reader' });
   let account;
@@ -1508,6 +1555,176 @@ async function processFile({ file, name, where, res, askBy, after = null, dryRun
   if (after) { await after(); aEmit('loader', 'Moved to Processed', { level: 'pass', file: F, stage: 'save' }); }
 }
 
+// ------------------------------------------------------------------ PDF statements and investment statements
+// PDFs (Axis card, EPF passbook, NSDL CAS) are read on this device with pdf.js; SSY statements are bank-style sheets.
+// Same rule as bank files: the document's own totals must prove the reading, or nothing is saved.
+const invLabel = id => `${id.institution} ${kindLabel(id.kind)}${id.last4 ? ' ··' + id.last4 : ''}`;
+async function processPdf({ file, name, where, res, askBy, after, dryRun, F, prefer }) {
+  let doc;
+  try { doc = await aStep('loader', 'Read the PDF', async () => { const r = await pdfLines(await file.arrayBuffer()); return aRep(r, 'pass', `${r.pages} page(s) read on this device`); }, { file: F, stage: 'read' }); }
+  catch (e) { res.errors.push(`${where}: ${e.message}`); aEmit('loader', "Couldn't read the PDF", { level: 'fail', detail: e.message, file: F, stage: 'read' }); return; }
+  const id = identifyPdf(doc.lines, name);
+  if (!id) { res.unknown.push({ where, missing: ['what kind of statement this is'] }); aEmit('loader', "Couldn't tell what this PDF is", { level: 'question', detail: 'Not an Axis card statement, EPF passbook or NSDL CAS. Nothing guessed.', file: F, stage: 'identify' }); return; }
+  const fn = fromFileName(name);
+  if (fn.last4 && id.last4 && fn.last4 !== id.last4 && id.kind === 'credit_card') { res.errors.push(`${where}: the file name says ··${fn.last4} but the statement says ··${id.last4}. Not imported.`); aEmit('loader', 'File name and statement disagree', { level: 'fail', file: F, stage: 'identify' }); return; }
+  aEmit('loader', `Identified ${invLabel(id)}`, { level: 'pass', detail: 'from the statement itself', file: F, stage: 'identify' });
+  const rd = readerFor(id);
+  if (!rd) { res.unverified.push({ where, label: invLabel(id) }); aEmit('reader', `No verified reader yet for ${invLabel(id)}`, { level: 'question', file: F, stage: 'reader' }); return; }
+  aEmit('reader', `Reader ${rd.id}`, { level: 'pass', detail: `verified ${rd.verified.on} · proof: ${rd.proof}`, file: F, stage: 'reader' });
+  if (id.kind === 'credit_card') return importPdfCard({ id, doc, name, where, res, askBy, after, dryRun, F, prefer });
+  const parsed = id.kind === 'epf' ? parseEpfPassbook(doc.lines) : parseNsdlCas(doc.lines);
+  if (!gate(parsed, { name, where, res, dryRun, F, key: `${id.kind}:${id.last4}` })) return;
+  if (dryRun) { res.tested = (res.tested || 0) + 1; aEmit('loader', 'Test run — nothing saved', { level: 'pass', file: F, stage: 'save' }); return; }
+  const r = await aStep('loader', 'Save to Investments', async () => {
+    const out = id.kind === 'epf' ? await saveEpf(parsed, name) : await saveCas(parsed, name);
+    return aRep(out, 'pass', out.summary);
+  }, { file: F, stage: 'save' });
+  res.investments = [...(res.investments || []), `${where}: ${r.summary}`]; res.files++;
+  if (after) { await after(); aEmit('loader', 'Moved to Processed', { level: 'pass', file: F, stage: 'save' }); }
+}
+
+/** The reconciler's file gate for a parsed document: any failed check blocks it and raises a question. */
+function gate(parsed, { name, where, res, dryRun, F, key }) {
+  const done = aStart('reconciler', `File gate · ${name}`);
+  for (const c of parsed.checks) { aEmit('reconciler', c.label, { level: c.status, detail: c.detail, file: F, stage: 'prove' }); aCount('reconciler', c.status); }
+  if (parsed.status === 'fail') {
+    const why = parsed.checks.filter(c => c.status === 'fail').map(c => `${c.label}: ${c.detail}`).join(' · ');
+    res.errors.push(`${where}: BLOCKED — ${why}`);
+    done(`Blocked ${name} — nothing saved`, 'fail');
+    if (!dryRun) notify([{ kind: 'import', severity: 'fail', title: `${name} was not imported`, body: why, fingerprint: `blocked:${key}:${name}` }]);
+    return false;
+  }
+  done(`${name} passed the gate`, parsed.status === 'warn' ? 'warn' : 'done');
+  return true;
+}
+
+async function importPdfCard({ id, doc, name, where, res, askBy, after, dryRun, F, prefer }) {
+  const p = parseAxisCard(doc.lines);
+  let account;
+  if (dryRun) account = { id: 'test-run', type: 'credit_card', name: `Test ${invLabel(id)}` };
+  else {
+    const m = matchAccount(id, myAccounts()); account = m.account;
+    // uploaded by hand with an account chosen: that choice answers "which account?"
+    if (!account && prefer && m.candidates.some(a => a.id === prefer.id)) { account = prefer; if (!prefer.last4) { const u = await api.update('accounts', prefer.id, { last4: id.last4 }); Object.assign(acct(prefer.id) || {}, u || { last4: id.last4 }); } }
+    if (!account) {
+      if (m.candidates.length) { (askBy[idKey(id)] ||= { id, candidates: m.candidates, files: [] }).files.push(where); aEmit('loader', `Which account is ${idLabel(id)}?`, { level: 'question', file: F, stage: 'account' }); return; }
+      account = await createAccountFor(id); res.created.push(account.name);
+    }
+  }
+  // the statement's rows, laid out like a card sheet, so categories, learning rules and duplicate fingerprints work the same way
+  const dd = iso => iso.split('-').reverse().join('/');
+  const rows = [['Date', 'Description', 'Amount', 'Debit / Credit'], ...p.txns.map(t => [dd(t.date), t.description, t.amount, t.direction === 'credit' ? 'Cr' : 'Dr'])];
+  const map = { ...guessMapping(rows[0]), positiveIs: 'debit' };
+  const built = await buildTransactions(rows, 0, map, { account, rules: S.rules, categories: S.categories, members: S.familyMembers, visibility: 'private', householdId: S.householdId });
+  // the card's own summary is the proof; add continuity with earlier statements of this card
+  const checks = [...p.checks];
+  const stored = dryRun ? [] : await api.select('account_balances', { eq: { account_id: account.id } });
+  const sd = p.facts.statementDate, same = stored.find(s => s.balance_date === sd);
+  if (same && Math.abs(same.balance - p.facts.total) >= 0.005) checks.push({ id: 'continuity', label: 'Agrees with earlier statements', status: 'fail', detail: `A statement dated ${sd} was imported before with ${fmt(same.balance)} owed; this one says ${fmt(p.facts.total)}.` });
+  else { const before = stored.filter(s => s.balance_date < sd).sort((a, b) => a.balance_date < b.balance_date ? 1 : -1)[0]; if (before && Math.abs(before.balance - p.facts.previous) >= 0.005) checks.push({ id: 'continuity', label: 'Agrees with earlier statements', status: 'warn', detail: `Gap: the statement of ${before.balance_date} ended at ${fmt(before.balance)} owed, but this one starts at ${fmt(p.facts.previous)}. A statement in between is missing.` }); }
+  const parsed = { checks, status: checks.some(c => c.status === 'fail') ? 'fail' : checks.some(c => c.status === 'warn') ? 'warn' : 'pass' };
+  if (!gate(parsed, { name, where, res, dryRun, F, key: account.id })) return;
+  if (dryRun) { res.tested = (res.tested || 0) + 1; aEmit('loader', 'Test run — nothing saved', { level: 'pass', detail: `${built.txns.length} transactions would be saved`, file: F, stage: 'save' }); return; }
+  const check = { status: parsed.status, checks, from: p.facts.from, to: sd, opening: p.facts.previous, closing: p.facts.total, eod: sd ? { [sd]: p.facts.total } : {} };
+  const { n } = await aStep('loader', 'Save to your database', async () => { const r = await commitImport({ account, fileName: name, built, check }); return aRep(r, 'pass', `${r.n} new · ${built.txns.length - r.n} already saved, skipped`); }, { file: F, stage: 'save' });
+  res.imported += n; res.dupes += built.txns.length - n; res.files++; if (parsed.status === 'warn') res.warned++;
+  if (after) { await after(); aEmit('loader', 'Moved to Processed', { level: 'pass', file: F, stage: 'save' }); }
+}
+
+/** Finds the holding a statement belongs to: by its number first, then by the person's name; never picks between two. */
+async function holdingFor({ asset, last4, nameHint, newName, platform }) {
+  const hs = await api.select('holdings', { eq: { household_id: S.householdId } });
+  const same = hs.filter(h => h.asset_type === asset);
+  const byNum = same.filter(h => last4 && String(h.identifier || '').endsWith(last4));
+  if (byNum.length === 1) return { holding: byNum[0] };
+  if (byNum.length > 1) return { ask: `${byNum.length} ${asset.toUpperCase()} holdings end in ··${last4}` };
+  const open = same.filter(h => !h.identifier);
+  const hint = String(nameHint || '').toLowerCase();
+  const byName = hint ? open.filter(h => `${h.name} ${h.holder_label}`.toLowerCase().includes(hint)) : [];
+  if (byName.length === 1) { const upd = await api.update('holdings', byName[0].id, { identifier: `··${last4}` }); return { holding: upd || { ...byName[0], identifier: `··${last4}` } }; }
+  const member = (S.familyMembers || []).find(m => hint && [m.name, ...(m.nicknames || [])].some(x => String(x).toLowerCase() === hint));
+  const [h] = await api.insert('holdings', [{ household_id: S.householdId, asset_type: asset, name: newName, identifier: `··${last4}`, holder_label: member?.name || nameHint || 'Me', member_id: member?.id || null, platform, source: 'import', current_value: 0, invested_amount: null }]);
+  // a holding typed in by hand for the same thing would now be counted twice: ask, don't merge on a guess
+  if (open.length) await notify([{ kind: 'newhold', severity: 'question', title: `New ${asset.toUpperCase()} holding: ${newName} ··${last4}`, body: `Tesoro added it from the statement. You also have ${open.map(x => `“${x.name}”`).join(', ')} without an account number. If one of them is the same account, delete it in Investments so it isn't counted twice.`, fingerprint: `newhold:${asset}:${last4}` }]);
+  return { holding: h, created: true };
+}
+
+/** Writes ledger entries for a holding. Entries already saved are skipped by their fingerprint; an older "opening" entry
+ *  is replaced when a statement from before it arrives, so balances are never counted twice. */
+async function saveLedger(holding, entries, { fileName, from }) {
+  const existing = await api.select('holding_txns', { eq: { holding_id: holding.id } });
+  const superseded = existing.filter(e => e.kind === 'opening' && from && e.txn_date >= from);
+  for (const e of superseded) await api.remove('holding_txns', e.id);
+  const keep = existing.filter(e => !superseded.includes(e));
+  const hasEarlier = keep.some(e => e.txn_date < from);
+  const rows = entries.filter(e => !(e.kind === 'opening' && hasEarlier)).map(e => ({ holding_id: holding.id, household_id: S.householdId, txn_date: e.date, kind: e.kind, amount: e.amount, description: e.description, source: 'import', dedupe_hash: e.key }));
+  const inserted = rows.length ? await api.insertIgnore('holding_txns', rows, 'holding_id,dedupe_hash') : [];
+  const all = await api.select('holding_txns', { eq: { holding_id: holding.id } });
+  const balance = Math.round(all.reduce((a, e) => a + Number(e.amount), 0) * 100) / 100;
+  const asOf = all.map(e => e.txn_date).sort().at(-1);
+  await api.update('holdings', holding.id, { current_value: balance, as_of_date: asOf, invested_amount: Math.round(all.filter(e => ['opening', 'deposit', 'withdrawal'].includes(e.kind)).reduce((a, e) => a + Number(e.amount), 0) * 100) / 100 });
+  return { inserted: inserted.length, balance, hasEarlier };
+}
+
+async function importSsy({ id, rows, h, name, where, res, after, dryRun, F }) {
+  const map = guessMapping(rows[h]);
+  if (!(map.date >= 0 && map.mode === 'split' && map.balance >= 0)) { res.errors.push(`${where}: the SSY statement's columns were not recognised.`); return; }
+  const built = await buildTransactions(rows, h, map, { account: { id: null, type: 'bank' }, rules: [], categories: S.categories, householdId: S.householdId, visibility: 'private' });
+  const check = checkStatement({ rows, headerIdx: h, built, existing: [], stored: [], kind: 'bank' });
+  if (!gate(check, { name, where, res, dryRun, F, key: `ssy:${id.last4}` })) return;
+  if (dryRun) { res.tested = (res.tested || 0) + 1; return; }
+  // the account holder's first name is printed above the table ("NAME SURNAME U/G …"); it only helps find or name the holding
+  const title = rows.slice(0, h).map(r => r.filter(Boolean).join(' ')).find(l => /\bU\/G\b/i.test(l)) || '';
+  const first = title.split(/\s+/)[0] || '';
+  const nice = first ? first[0] + first.slice(1).toLowerCase() : '';
+  const opened = rows.slice(0, h).map(r => r.join(' ')).join(' ').match(/Open Date\s*:\s*(\d{2}\/\d{2}\/\d{4})/i);
+  const found = await holdingFor({ asset: 'ssy', last4: id.last4, nameHint: nice, newName: `Sukanya Samriddhi${nice ? ' – ' + nice : ''}`, platform: 'HDFC Bank' });
+  if (found.ask) { res.errors.push(`${where}: waits — ${found.ask}. Open Investments and keep the number on one of them only.`); return; }
+  const hold = found.holding;
+  if (opened && !hold.opened_on) await api.update('holdings', hold.id, { opened_on: opened[1].split('/').reverse().join('-') }).catch(() => {});
+  const first0 = built.txns.map(t => t.txn_date).sort()[0];
+  const entries = [];
+  if (check.opening != null) entries.push({ date: addDays(first0, -1), kind: 'opening', amount: check.opening, description: 'Opening balance (from statement)', key: `ssy|${id.last4}|ob|${first0}` });
+  for (const t of built.txns) entries.push({ date: t.txn_date, kind: t.direction === 'debit' ? 'withdrawal' : /interest/i.test(t.description || '') ? 'interest' : 'deposit', amount: t.direction === 'debit' ? -t.amount : t.amount, description: t.description, key: t.dedupe_hash });
+  const r = await saveLedger(hold, entries, { fileName: name, from: first0 });
+  // continuity: if earlier entries exist, the ledger must reach exactly this statement's closing balance
+  if (r.hasEarlier && check.closing != null && Math.abs(r.balance - check.closing) >= 0.005) await notify([{ kind: 'import', severity: 'warn', title: `${hold.name}: balance doesn't join up`, body: `After ${name}, Tesoro's record is ${fmt(r.balance)} but the statement closes at ${fmt(check.closing)}. A statement in between may be missing.`, fingerprint: `ssy-join:${hold.id}:${check.to}` }]);
+  res.investments = [...(res.investments || []), `${where}: ${hold.name} — ${r.inserted} new entries, balance ${fmt(r.balance)}${found.created ? ' (new holding)' : ''}`]; res.files++;
+  if (after) { await after(); aEmit('loader', 'Moved to Processed', { level: 'pass', file: F, stage: 'save' }); }
+}
+
+async function saveEpf(p, fileName) {
+  const found = await holdingFor({ asset: 'epf', last4: p.memberId.slice(-4), nameHint: '', newName: `EPF – ${p.establishment?.name || 'employer'}`, platform: 'EPFO' });
+  if (found.ask) throw new Error(`Which EPF holding? ${found.ask}`);
+  const entries = epfLedger(p);
+  const from = entries.map(e => e.date).sort()[0];
+  const r = await saveLedger(found.holding, entries, { fileName, from });
+  return { summary: `${found.holding.name} — ${r.inserted} new entries, balance ${fmt(r.balance)} (pension kept aside)` };
+}
+
+async function saveCas(p, fileName) {
+  const hs = await api.select('holdings', { eq: { household_id: S.householdId } });
+  let created = 0, updated = 0, closed = 0;
+  const seen = new Set();
+  for (const a of p.accounts) {
+    const platform = a.type === 'MF' ? 'Mutual fund (direct)' : `${(a.dp || '').replace(/\s+(LIMITED|LTD\.?|PRIVATE)\b.*$/i, '').replace(/\b\w+/g, w => w[0] + w.slice(1).toLowerCase())} demat ··${String(a.clientId || '').slice(-4)}`;
+    for (const x of a.holdings) {
+      const identifier = a.type === 'MF' ? `${x.isin} · folio ${x.folio}` : `${x.isin} · ${a.dpId}-${String(a.clientId).slice(-4)}`;
+      seen.add(identifier);
+      const row = { asset_type: x.asset, name: x.name, identifier, platform, quantity: x.qty, current_value: x.value, as_of_date: p.to, source: 'import',
+        ...(x.cost != null ? { invested_amount: x.cost, avg_cost: x.avgCost } : {}), notes: a.group === 'joint' ? 'Joint folio — counted as yours' : null };
+      const old = hs.find(h => h.identifier === identifier) || hs.find(h => h.source === 'manual' && !h.identifier && h.asset_type === x.asset && h.name.toLowerCase() === x.name.toLowerCase());
+      if (old) { if (!old.as_of_date || old.as_of_date <= p.to) { await api.update('holdings', old.id, row); updated++; } }
+      else if (x.qty > 0) { await api.insert('holdings', [{ ...row, household_id: S.householdId, holder_label: 'Me' }]); created++; }   // a 0-quantity line is something already sold
+    }
+  }
+  // holdings an earlier CAS brought in that are no longer there were sold or moved: value 0, kept for history
+  for (const h of hs.filter(h => h.source === 'import' && ['stock', 'mutual_fund'].includes(h.asset_type) && h.identifier && / · /.test(h.identifier) && !seen.has(h.identifier) && (h.as_of_date || '') < p.to)) {
+    await api.update('holdings', h.id, { quantity: 0, current_value: 0, as_of_date: p.to, notes: `Not in the CAS of ${p.to}` }); closed++;
+  }
+  return { summary: `${created} new · ${updated} updated${closed ? ` · ${closed} no longer held` : ''} — value ${fmt(p.grandTotal)} as on ${p.to}` };
+}
+
 // Reads every statement under the master folder (any subfolder, any name). The account is worked out from the
 // file name and the statement itself — never from the folder name. When that is not certain, the file waits and Tesoro asks.
 async function syncFolder({ interactive = false } = {}) {
@@ -1544,8 +1761,9 @@ const folderTodo = r => r ? r.ask.length + r.needsSetup.length + r.unknown.lengt
 function folderResultSheet(r) {
   const item = (ic, col, t, p, btn = '') => `<div class="row" style="cursor:default">${tile(ic, col, 'sm')}<div class="mid"><span class="t1" style="white-space:normal">${t}</span>${p ? `<span class="t2" style="white-space:normal">${p}</span>` : ''}</div>${btn}</div>`;
   const rows = [];
-  rows.push(r.files ? item('circle-check', '--c-mint', `${r.imported} new transaction${r.imported === 1 ? '' : 's'} from ${r.files} file${r.files === 1 ? '' : 's'}`, `${r.dupes ? `${r.dupes} already in Tesoro were skipped · ` : ''}${r.warned ? `Reconciled with warnings — see Inbox` : 'Every check passed'} · files moved to Processed`)
+  if (!(r.investments || []).length || r.imported || r.dupes) rows.push(r.files ? item('circle-check', '--c-mint', `${r.imported} new transaction${r.imported === 1 ? '' : 's'} from ${r.files} file${r.files === 1 ? '' : 's'}`, `${r.dupes ? `${r.dupes} already in Tesoro were skipped · ` : ''}${r.warned ? `Reconciled with warnings — see Inbox` : 'Every check passed'}${r.oneOff ? '' : ' · files moved to Processed'}`)
     : item('circle-check', '--c-gray', (r.ask.length || r.needsSetup.length || r.unknown.length || r.unverified.length || r.pdf.length || r.errors.length) ? 'Nothing imported yet' : 'All caught up — no new statements', ''));
+  (r.investments || []).forEach(x => rows.push(item('chart-pie-2', '--c-mint', esc(x.split(': ')[0]), `Saved to Investments — ${esc(x.split(': ').slice(1).join(': '))}`)));
   r.created.forEach(n => rows.push(item('building-bank', '--c-teal', `New account added: ${esc(n)}`, 'Found on the statement. Rename it in Settings → Accounts if you like.')));
   r.ask.forEach((x, i) => rows.push(`<div class="row" style="cursor:default;flex-wrap:wrap">${tile('help-circle', '--c-amber', 'sm')}<div class="mid"><span class="t1" style="white-space:normal">Which account is ${esc(idLabel(x.id))}?</span><span class="t2" style="white-space:normal">${x.files.length} file${x.files.length > 1 ? 's' : ''} · asked once, then automatic</span>
       <select data-ask="${i}" style="margin-top:8px;width:100%"><option value="">Choose…</option>${x.candidates.map(a => `<option value="${a.id}">${esc(a.name)}</option>`).join('')}<option value="new">A new account (${esc(accountNameFor(x.id))})</option></select></div></div>`));
@@ -1554,7 +1772,7 @@ function folderResultSheet(r) {
   r.unknown.forEach(x => rows.push(item('help-circle', '--c-gray', esc(x.where), `Neither the file name nor the statement says the ${esc(x.missing.join(', '))}, so it waits. Nothing was guessed. Rename the file to include them, e.g. HDFC_Savings_XXXX1234.xls.`)));
   r.pdf.forEach(x => rows.push(item('file-text', '--c-gray', esc(x), 'PDF reader comes next. For now, download the CSV/Excel version into the same folder.')));
   r.errors.forEach(x => rows.push(item('alert-triangle', '--c-rose', esc(x), '')));
-  openSheet('Statements folder', `<div class="list">${rows.join('')}</div>
+  openSheet(r.oneOff ? 'Statement upload' : 'Statements folder', `<div class="list">${rows.join('')}</div>
     <p class="tiny muted" style="margin-top:12px">${icon('lock', 12)} Files were read on this computer only. Just the transactions were saved to Tesoro.</p>
     <div class="sheet-foot">${r.ask.length ? '<button class="btn primary" id="askgo">Save & import</button>' : '<button class="btn primary" data-close>Close</button>'}</div>`, sheet => {
     $$('[data-setup]', sheet).forEach(b => b.onclick = () => { S.importPreload = r.needsSetup[+b.dataset.setup]; closeSheet(); go('import'); });
@@ -1664,7 +1882,7 @@ async function screenInvest(main) {
           }).join('')}</div>`;
       }).join('')}
     </div></div>` : `<div class="card empty"><span class="tile">${icon('chart-pie-2', 26)}</span><h2>Start your portfolio</h2><p class="small" style="margin-bottom:14px">Add stocks, mutual funds, FDs, PPF, EPF, NPS, Sukanya Samriddhi, gold, property, bank & cash balances or insurance like a term plan.</p><button class="btn primary" data-addh>${icon('plus', 18)}Add investment</button></div>`}
-    <div class="note">${icon('sparkles', 18)}<span>Coming next: import holdings from Zerodha, HDFC Sec, ICICI Direct and Religare, your mutual fund CAS, and the EPF passbook.</span></div>`;
+    <div class="note">${icon('sparkles', 18)}<span>SSY statements, EPF passbooks and the NSDL CAS update these holdings when you put them in your TESORO folder. Coming next: Zerodha, Religare and Rupeezy holdings and ledgers.</span></div>`;
   $$('[data-h]', main).forEach(b => b.onclick = () => { S.holder = b.dataset.h; screenInvest(main); });
   $$('[data-addh]', main).forEach(b => b.onclick = () => holdingSheet());
   $$('[data-go]', main).forEach(b => b.onclick = () => go(b.dataset.go));
@@ -1802,7 +2020,7 @@ function screenMore(main) {
         <div class="row" data-sw="wife@demo">${tile('user', '--c-rose', 'sm')}<div class="mid"><span class="t1">View as “Wife”</span><span class="t2">Check what's private vs shared</span></div></div>
         <div class="row" id="reset">${tile('refresh', '--c-gray', 'sm')}<div class="mid"><span class="t1">Reset demo data</span></div></div></div>` : ''}
       <button class="btn danger block" id="out" style="margin-top:22px">${icon('logout', 18)}Sign out</button>
-      <p class="tiny muted" style="text-align:center;margin-top:12px">${APP_NAME} v2.1 · ${isDemo ? 'demo mode' : 'connected'}</p>
+      <p class="tiny muted" style="text-align:center;margin-top:12px">${APP_NAME} v2.2 · ${isDemo ? 'demo mode' : 'connected'}</p>
     </div></div>`;
   loadIdentities(main);
   if ($('#folder-card', main)) loadFolderCard(main);
