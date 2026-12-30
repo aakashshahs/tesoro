@@ -20,7 +20,7 @@ Read the owner's private `PROGRESS.md` first (kept OUT of this repo because the 
   - **Never overwrite the filled-in `config.js` on GitHub.** Never put a service_role key in the app.
 - **Database:**
   - `schema.sql` creates a fresh database.
-  - `migration_v1_5.sql` → `v1_9` → `v2_1` → `v2_2` upgrade an existing one. Each is re-runnable, and v2_1 rolls back if counts or sums change.
+  - `migration_v1_5.sql` → `v1_9` → `v2_1` → `v2_2` → `v2_3` upgrade an existing one. Each is re-runnable, and v2_1 rolls back if counts or sums change.
   - The owner runs SQL himself in the Supabase SQL Editor. Give him files plus plain steps.
 
 ## Layout

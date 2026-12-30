@@ -1643,6 +1643,8 @@ async function holdingFor({ asset, last4, nameHint, newName, platform }) {
   const byName = hint ? open.filter(h => `${h.name} ${h.holder_label}`.toLowerCase().includes(hint)) : [];
   if (byName.length === 1) { const upd = await api.update('holdings', byName[0].id, { identifier: `··${last4}` }); return { holding: upd || { ...byName[0], identifier: `··${last4}` } }; }
   const member = (S.familyMembers || []).find(m => hint && [m.name, ...(m.nicknames || [])].some(x => String(x).toLowerCase() === hint));
+  const exists = (await api.select('holdings', { eq: { household_id: S.householdId, identifier: `··${last4}`, source: 'import' } }))[0];
+  if (exists) return { holding: exists };
   const [h] = await api.insert('holdings', [{ household_id: S.householdId, asset_type: asset, name: newName, identifier: `··${last4}`, holder_label: member?.name || nameHint || 'Me', member_id: member?.id || null, platform, source: 'import', current_value: 0, invested_amount: null }]);
   // a holding typed in by hand for the same thing would now be counted twice: ask, don't merge on a guess
   if (open.length) await notify([{ kind: 'newhold', severity: 'question', title: `New ${asset.toUpperCase()} holding: ${newName} ··${last4}`, body: `Tesoro added it from the statement. You also have ${open.map(x => `“${x.name}”`).join(', ')} without an account number. If one of them is the same account, delete it in Investments so it isn't counted twice.`, fingerprint: `newhold:${asset}:${last4}` }]);
@@ -1715,7 +1717,14 @@ async function saveCas(p, fileName) {
         ...(x.cost != null ? { invested_amount: x.cost, avg_cost: x.avgCost } : {}), notes: a.group === 'joint' ? 'Joint folio — counted as yours' : null };
       const old = hs.find(h => h.identifier === identifier) || hs.find(h => h.source === 'manual' && !h.identifier && h.asset_type === x.asset && h.name.toLowerCase() === x.name.toLowerCase());
       if (old) { if (!old.as_of_date || old.as_of_date <= p.to) { await api.update('holdings', old.id, row); updated++; } }
-      else if (x.qty > 0) { await api.insert('holdings', [{ ...row, household_id: S.householdId, holder_label: 'Me' }]); created++; }   // a 0-quantity line is something already sold
+      else if (x.qty > 0) {
+        try { await api.insert('holdings', [{ ...row, household_id: S.householdId, holder_label: 'Me' }]); created++; }
+        catch (e) {   // saved meanwhile (the database allows one imported holding per identifier): update that one instead
+          const again = (await api.select('holdings', { eq: { household_id: S.householdId, identifier } }))[0];
+          if (!again) throw e;
+          await api.update('holdings', again.id, row); updated++;
+        }
+      }   // a 0-quantity line is something already sold
     }
   }
   // holdings an earlier CAS brought in that are no longer there were sold or moved: value 0, kept for history
@@ -1727,7 +1736,14 @@ async function saveCas(p, fileName) {
 
 // Reads every statement under the master folder (any subfolder, any name). The account is worked out from the
 // file name and the statement itself — never from the folder name. When that is not certain, the file waits and Tesoro asks.
-async function syncFolder({ interactive = false } = {}) {
+// One sync at a time: the automatic sync when the app opens and the Sync button share the same run,
+// so a statement can never be saved twice by two runs racing each other.
+function syncFolder(opts = {}) {
+  if (S.syncRun) return S.syncRun;
+  S.syncRun = syncFolderOnce(opts).finally(() => { S.syncRun = null; });
+  return S.syncRun;
+}
+async function syncFolderOnce({ interactive = false } = {}) {
   if (!folderSupported()) { if (interactive) toast('Open Tesoro in Chrome or Edge on your laptop to use the folder.', true); return null; }
   const root = await getHandle();
   if (!root) { if (interactive) toast('Connect your TESORO folder in Settings first.', true); return null; }
@@ -2020,7 +2036,7 @@ function screenMore(main) {
         <div class="row" data-sw="wife@demo">${tile('user', '--c-rose', 'sm')}<div class="mid"><span class="t1">View as “Wife”</span><span class="t2">Check what's private vs shared</span></div></div>
         <div class="row" id="reset">${tile('refresh', '--c-gray', 'sm')}<div class="mid"><span class="t1">Reset demo data</span></div></div></div>` : ''}
       <button class="btn danger block" id="out" style="margin-top:22px">${icon('logout', 18)}Sign out</button>
-      <p class="tiny muted" style="text-align:center;margin-top:12px">${APP_NAME} v2.2 · ${isDemo ? 'demo mode' : 'connected'}</p>
+      <p class="tiny muted" style="text-align:center;margin-top:12px">${APP_NAME} v2.3 · ${isDemo ? 'demo mode' : 'connected'}</p>
     </div></div>`;
   loadIdentities(main);
   if ($('#folder-card', main)) loadFolderCard(main);
