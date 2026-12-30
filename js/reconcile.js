@@ -122,7 +122,9 @@ export function checkStatement(ctx) {
 
   // 5. End-of-day balances, used for continuity with earlier statements of the same account.
   const eod = {};
-  if (hasBal) txns.forEach((t, i) => { eod[t.txn_date] = meta[i].balance; });
+  // Day-end balances only for days inside the statement period. An extra day the bank added may be only part of
+  // that day, so it is neither saved nor compared — the next statement brings the full day.
+  if (hasBal) txns.forEach((t, i) => { if (!isExtra(t)) eod[t.txn_date] = meta[i].balance; });
   if (hasBal && stored.length) {
     // A day the earlier file covered only partly (it was downloaded before the day ended) shows a different day-end
     // balance. That's not a clash if the earlier balance appears in this file's running balance on that day.

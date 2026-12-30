@@ -66,6 +66,9 @@ console.log('Reading & reconciliation');
   t('a day the earlier file only partly covered is not a clash', st(cont.res, 'continuity') === 'pass', JSON.stringify(cont.res.checks.find(c => c.id === 'continuity')));
   const wrong = await run(makeStatement(L), [], [{ balance_date: '2026-04-10', balance: 12345 }]);
   t('a real balance clash still fails', st(wrong.res, 'continuity') === 'fail');
+  t('the extra day is not saved as a day-end balance (it may be a part day)', one.res.eod['2026-05-01'] === undefined && one.res.eod['2026-04-27'] != null);
+  const later = await run(makeStatement(L, { tamper: extraRow('01/05/26') }), [], [{ balance_date: '2026-05-01', balance: 999999 }]);
+  t('a full-day balance saved from the next statement does not clash with the part day', st(later.res, 'continuity') === 'pass', JSON.stringify(later.res.checks.find(c => c.id === 'continuity')));
   t('extra-day rows de-duplicate against the next statement', base.built.txns.every(x => one.built.txns.some(y => y.dedupe_hash === x.dedupe_hash))); }
 { const { res } = await run(makeStatement(L, { tamper: rows => rows.splice(7, 1) }));
   t('a missing row fails the running balance', st(res, 'chain') === 'fail');
