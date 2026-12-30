@@ -3,8 +3,6 @@
 // Only the transactions parsed from them are saved to the database.
 
 export const LAYOUT = ['Processed'];   // only the archive folder is created; you name your own statement folders
-export const STATEMENT_FOLDERS = ['HDFC Bank', 'HDFC Card'];           // readers ready today
-export const PENDING_FOLDERS = ['Zerodha', 'CAS', 'EPF', 'Investments']; // readers built once samples arrive
 const READABLE = /\.(csv|xls|xlsx|txt)$/i;
 
 export const folderSupported = () => typeof window !== 'undefined' && 'showDirectoryPicker' in window;
@@ -55,14 +53,11 @@ export async function hasPermission(h, request = false) {
 /** Lists files waiting in each subfolder (Processed is skipped). */
 export async function scan(root) {
   const out = [];
+  const list = async dir => { const files = []; for await (const [fname, fh] of dir.entries()) { if (fh.kind !== 'file' || fname.startsWith('.') || fname.startsWith('~$')) continue; files.push({ name: fname, handle: fh, readable: READABLE.test(fname), pdf: /\.pdf$/i.test(fname) }); } return files; };
+  out.push({ folder: '', dir: root, files: await list(root) });          // files dropped straight into the master folder
   for await (const [name, dir] of root.entries()) {
     if (dir.kind !== 'directory' || name === 'Processed') continue;
-    const files = [];
-    for await (const [fname, fh] of dir.entries()) {
-      if (fh.kind !== 'file' || fname.startsWith('.') || fname.startsWith('~$')) continue;
-      files.push({ name: fname, handle: fh, readable: READABLE.test(fname), pdf: /\.pdf$/i.test(fname) });
-    }
-    out.push({ folder: name, dir, files });
+    out.push({ folder: name, dir, files: await list(dir) });
   }
   return out;
 }

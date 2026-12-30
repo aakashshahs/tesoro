@@ -3,9 +3,10 @@ import { readRows, detectHeader, guessMapping, buildTransactions } from './impor
 import { parseNarration } from './categorize.js';
 import { checkStatement, possibleDuplicates, pairTransfers } from './reconcile.js';
 import { ssyVerify } from './ssy.js';
+import { identifyStatement, matchAccount, isVerified } from './identify.js';
 import { icon } from './icons.js';
 import { parseSpoken, speechSupported, listen } from './voice.js';
-import { folderSupported, getHandle, pickFolder, clearHandle, hasPermission, scan, moveToProcessed, ensureLayout, STATEMENT_FOLDERS, PENDING_FOLDERS } from './folder.js';
+import { folderSupported, getHandle, pickFolder, clearHandle, hasPermission, scan, moveToProcessed, ensureLayout } from './folder.js';
 
 // ------------------------------------------------------------------ constants
 const APP_NAME = 'Tesoro';
@@ -1108,10 +1109,18 @@ async function refreshBadge() {
 }
 
 // ------------------------------------------------------------------ STATEMENTS FOLDER (read locally, never uploaded)
-const folderMap = () => { try { return JSON.parse(store('folderMap') || '{}'); } catch { return {}; } };
-// Only an account YOU picked for the folder is used — never a guess from the folder name.
-const accountForFolder = folder => acct(folderMap()[folder]) || null;
 
+const myAccounts = () => S.accounts.filter(a => a.owner_id === me() && a.type !== 'cash' && a.is_active !== false);
+const idKey = id => `${id.institution}|${id.kind}|${id.last4}`;
+const idLabel = id => `${id.institution} ${id.kind === 'credit_card' ? 'card' : 'account'} ··${id.last4}`;
+async function createAccountFor(id) {
+  const row = { name: `${id.institution} ··${id.last4}`, institution: id.institution, type: id.kind, last4: id.last4, household_id: S.householdId, owner_id: me() };
+  const a = (await api.insert('accounts', [row]))[0]; S.accounts.push(a); return a;
+}
+
+// Reads every statement under the master folder (any subfolder, any name). The account is worked out from the
+// bank name and account/card number printed in the statement — never from the folder name. When that is not
+// certain, the file waits and Tesoro asks.
 async function syncFolder({ interactive = false } = {}) {
   if (!folderSupported()) { if (interactive) toast('Open Tesoro in Chrome or Edge on your laptop to use the folder.', true); return null; }
   const root = await getHandle();
@@ -1119,61 +1128,94 @@ async function syncFolder({ interactive = false } = {}) {
   if (!(await hasPermission(root, interactive))) { S.folderNeedsPermission = true; if (interactive) toast('Tesoro needs permission to read the folder.', true); return null; }
   S.folderNeedsPermission = false;
   try { await ensureLayout(root); } catch { /* read-only or moved */ }
-  const res = { imported: 0, dupes: 0, files: 0, needsSetup: [], needsMap: [], pdf: [], waiting: [], errors: [] };
+  const res = { imported: 0, dupes: 0, files: 0, warned: 0, created: [], ask: [], needsSetup: [], unknown: [], unverified: [], pdf: [], errors: [] };
+  const askBy = {};
   const ym = ymOf(new Date());
   for (const { folder, dir, files } of await scan(root)) {
-    if (!files.length) continue;
-    if (PENDING_FOLDERS.includes(folder)) { res.waiting.push({ folder, n: files.length }); continue; }
-    const account = accountForFolder(folder);
-    if (!account) { res.needsMap.push({ folder, n: files.length }); continue; }
     for (const f of files) {
-      if (f.pdf) { res.pdf.push(`${folder}/${f.name}`); continue; }
+      const where = folder ? `${folder} / ${f.name}` : f.name;
+      if (f.pdf) { res.pdf.push(where); continue; }
       if (!f.readable) continue;
       try {
         const file = await f.handle.getFile();
         const rows = await readRows(file);
         const h = detectHeader(rows);
-        if (h < 0) { res.errors.push(`${folder}/${f.name}: couldn't find the column headings`); continue; }
+        const id = identifyStatement(rows, f.name, h);
+        if (id.conflict) { res.errors.push(`${where}: ${id.conflict} Not imported.`); continue; }
+        if (!id.institution || !id.kind || !id.last4) { res.unknown.push(where); continue; }
+        if (!isVerified(id)) { res.unverified.push({ where, label: idLabel(id) }); continue; }
+        let { account, candidates } = matchAccount(id, myAccounts());
+        if (!account) {
+          if (candidates.length) { const k = idKey(id); (askBy[k] ||= { id, candidates, files: [] }).files.push(where); continue; }
+          account = await createAccountFor(id); res.created.push(account.name);
+        }
+        if (h < 0) { res.errors.push(`${where}: couldn't find the column headings`); continue; }
         const sig = rows[h].map(c => String(c).trim().toLowerCase()).join('|');
-        const saved = account.import_mapping;
-        const after = () => moveToProcessed(root, folder, dir, f.name, file, ym);
-        if (!saved || saved.signature !== sig) { res.needsSetup.push({ folder, name: f.name, file, account, after }); continue; }
-        const built = await buildTransactions(rows, h, saved, { account, rules: S.rules, categories: S.categories, visibility: saved.visibility || 'private', householdId: S.householdId });
+        let map = account.import_mapping?.signature === sig ? account.import_mapping : null, auto = false;
+        if (!map) {
+          const g = guessMapping(rows[h]);
+          if (g.date >= 0 && g.description >= 0 && g.mode === 'split' && g.balance >= 0) { map = { ...g, signature: sig, visibility: 'private' }; auto = true; }
+          else { res.needsSetup.push({ folder: folder || 'TESORO', name: f.name, file, account, after: () => moveToProcessed(root, folder || 'Other', dir, f.name, file, ym) }); continue; }
+        }
+        const built = await buildTransactions(rows, h, map, { account, rules: S.rules, categories: S.categories, visibility: map.visibility || 'private', householdId: S.householdId });
         const check = await prepareChecks(account, rows, h, built);
-        if (check.status === 'fail') {
-          const why = check.checks.filter(c => c.status === 'fail').map(c => `${c.label}: ${c.detail}`).join(' · ');
-          res.errors.push(`${folder}/${f.name}: BLOCKED — ${why}`);
+        const chain = check.checks.find(c => c.id === 'chain');
+        // Columns read automatically are only trusted if every row's running balance proves them right.
+        if (check.status === 'fail' || (auto && chain?.status !== 'pass')) {
+          const why = check.checks.filter(c => c.status === 'fail' || (auto && c.id === 'chain')).map(c => `${c.label}: ${c.detail}`).join(' · ');
+          res.errors.push(`${where}: BLOCKED — ${why}`);
           await notify([{ kind: 'import', severity: 'fail', title: `${f.name} was not imported`, body: why, fingerprint: `blocked:${account.id}:${f.name}` }]);
           continue;
         }
-        const { n } = await commitImport({ account, fileName: f.name, built, check });
-        res.imported += n; res.dupes += built.txns.length - n; res.files++;
-        await after();
-      } catch (e) { console.error(e); res.errors.push(`${folder}/${f.name}: ${e.message || e}`); }
+        const { n } = await commitImport({ account, fileName: f.name, built, check, map: auto ? map : undefined, vis: map.visibility });
+        res.imported += n; res.dupes += built.txns.length - n; res.files++; if (check.status === 'warn') res.warned++;
+        await moveToProcessed(root, folder || 'Other', dir, f.name, file, ym);
+      } catch (e) { console.error(e); res.errors.push(`${where}: ${e.message || e}`); }
     }
   }
+  res.ask = Object.values(askBy);
   store('folderLast', new Date().toISOString());
-  if (res.imported) invalidate();
+  if (res.imported || res.created.length) invalidate();
   if (res.files) await runReconciliation();
   S.folderResult = res;
   return res;
 }
-const folderTodo = r => r ? r.needsSetup.length + r.needsMap.length + r.pdf.length + r.errors.length : 0;
+const folderTodo = r => r ? r.ask.length + r.needsSetup.length + r.unknown.length + r.pdf.length + r.errors.length : 0;
 
 function folderResultSheet(r) {
   const item = (ic, col, t, p, btn = '') => `<div class="row" style="cursor:default">${tile(ic, col, 'sm')}<div class="mid"><span class="t1" style="white-space:normal">${t}</span>${p ? `<span class="t2" style="white-space:normal">${p}</span>` : ''}</div>${btn}</div>`;
   const rows = [];
-  rows.push(r.files ? item('circle-check', '--c-mint', `${r.imported} new transaction${r.imported === 1 ? '' : 's'} from ${r.files} file${r.files === 1 ? '' : 's'}`, `${r.dupes ? `${r.dupes} already in Tesoro were skipped · ` : ''}Files moved to Processed`)
-    : item('circle-check', '--c-gray', folderTodo(r) || r.waiting.length ? 'Nothing imported automatically yet' : 'All caught up — no new statements', ''));
-  r.needsSetup.forEach((x, i) => rows.push(item('adjustments-horizontal', '--c-amber', `${esc(x.folder)} / ${esc(x.name)}`, `First time for this format — check the columns once and it's automatic after that.`, `<button class="btn sm primary" data-setup="${i}">Set up</button>`)));
-  r.needsMap.forEach(x => rows.push(item('folder', '--c-amber', `${esc(x.folder)}: ${x.n} file${x.n > 1 ? 's' : ''}`, 'Choose which account this folder is for in Settings → Statements folder.')));
+  rows.push(r.files ? item('circle-check', '--c-mint', `${r.imported} new transaction${r.imported === 1 ? '' : 's'} from ${r.files} file${r.files === 1 ? '' : 's'}`, `${r.dupes ? `${r.dupes} already in Tesoro were skipped · ` : ''}${r.warned ? `Reconciled with warnings — see Checks & alerts` : 'Every check passed'} · files moved to Processed`)
+    : item('circle-check', '--c-gray', (r.ask.length || r.needsSetup.length || r.unknown.length || r.unverified.length || r.pdf.length || r.errors.length) ? 'Nothing imported yet' : 'All caught up — no new statements', ''));
+  r.created.forEach(n => rows.push(item('building-bank', '--c-teal', `New account added: ${esc(n)}`, 'Found on the statement. Rename it in Settings → Accounts if you like.')));
+  r.ask.forEach((x, i) => rows.push(`<div class="row" style="cursor:default;flex-wrap:wrap">${tile('help-circle', '--c-amber', 'sm')}<div class="mid"><span class="t1" style="white-space:normal">Which account is ${esc(idLabel(x.id))}?</span><span class="t2" style="white-space:normal">${x.files.length} file${x.files.length > 1 ? 's' : ''} · asked once, then automatic</span>
+      <select data-ask="${i}" style="margin-top:8px;width:100%"><option value="">Choose…</option>${x.candidates.map(a => `<option value="${a.id}">${esc(a.name)}</option>`).join('')}<option value="new">A new account (${esc(x.id.institution)} ··${esc(x.id.last4)})</option></select></div></div>`));
+  r.needsSetup.forEach((x, i) => rows.push(item('adjustments-horizontal', '--c-amber', esc(x.name), `First time for this format — check the columns once and it's automatic after that.`, `<button class="btn sm primary" data-setup="${i}">Set up</button>`)));
+  r.unverified.forEach(x => rows.push(item('clock-hour-4', '--c-gray', `${esc(x.where)}`, `${esc(x.label)} — this reader isn't verified yet, so the file waits. Send me a masked sample and I'll add it.`)));
+  r.unknown.forEach(x => rows.push(item('help-circle', '--c-gray', esc(x), "Couldn't find the bank name and account number on this file, so it waits. Nothing was guessed.")));
   r.pdf.forEach(x => rows.push(item('file-text', '--c-gray', esc(x), 'PDF reader comes next. For now, download the CSV/Excel version into the same folder.')));
-  r.waiting.forEach(x => rows.push(item('clock-hour-4', '--c-gray', `${esc(x.folder)}: ${x.n} file${x.n > 1 ? 's' : ''} waiting`, 'This reader gets built once I have a masked sample of this file.')));
   r.errors.forEach(x => rows.push(item('alert-triangle', '--c-rose', esc(x), '')));
   openSheet('Statements folder', `<div class="list">${rows.join('')}</div>
     <p class="tiny muted" style="margin-top:12px">${icon('lock', 12)} Files were read on this computer only. Just the transactions were saved to Tesoro.</p>
-    <div class="sheet-foot"><button class="btn primary" data-close>Done</button></div>`, sheet => {
+    <div class="sheet-foot">${r.ask.length ? '<button class="btn primary" id="askgo">Save & import</button>' : '<button class="btn primary" data-close>Done</button>'}</div>`, sheet => {
     $$('[data-setup]', sheet).forEach(b => b.onclick = () => { S.importPreload = r.needsSetup[+b.dataset.setup]; closeSheet(); go('import'); });
+    const g = $('#askgo', sheet);
+    if (g) g.onclick = async () => {
+      const picks = $$('[data-ask]', sheet).map(sel => [r.ask[+sel.dataset.ask], sel.value]);
+      if (picks.some(([, v]) => !v)) return toast('Choose an account for each one first.', true);
+      g.disabled = true;
+      const ok = await guard(async () => {
+        for (const [x, v] of picks) {
+          if (v === 'new') await createAccountFor(x.id);
+          else { const upd = await api.update('accounts', v, { last4: x.id.last4 }); Object.assign(acct(v), upd); }
+        }
+        return true;
+      });
+      if (!ok) { g.disabled = false; return; }
+      closeSheet();
+      const again = await guard(() => syncFolder({ interactive: true }));
+      if (again && again !== true) folderResultSheet(again);
+    };
   });
 }
 
@@ -1200,17 +1242,9 @@ async function loadFolderCard(main) {
   }
   const ok = await hasPermission(root);
   const last = store('folderLast');
-  const map = folderMap();
-  let subs = [];
-  if (ok) { try { subs = (await scan(root)).map(x => x.folder).filter(f => !PENDING_FOLDERS.includes(f)); } catch { subs = []; } }
-  { const seen = new Set(); subs = subs.filter(f => { const k = f.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; }); }
-  const mine = S.accounts.filter(a => a.owner_id === me() && a.type !== 'cash');
   box.innerHTML = `<div class="row" style="cursor:default;padding:0 0 12px">${tile('folder', '--c-teal', 'sm')}<div class="mid"><span class="t1">${esc(root.name)}</span><span class="t2">${ok ? `Ready${last ? ' · last synced ' + esc(new Date(last).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })) : ''}` : 'Needs permission — tap Sync now'}</span></div></div>
-    <div class="field-label" style="margin-top:0">Which account each folder is for</div>
-    ${subs.map(f => `<label class="field" style="margin-top:8px"><span>${esc(f)}</span><select data-map="${esc(f)}"><option value="">Not set</option>${mine.map(a => `<option value="${a.id}" ${map[f] === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>`).join('')}
-    <p class="tiny muted" style="margin-top:8px">Zerodha, CAS, EPF and Investments readers are added once I have a masked sample of each file.</p>
+    <p class="tiny muted" style="margin:0">Drop statements in any subfolder, with any names. Tesoro reads the bank name and account or card number printed on each statement to know which account it is — and asks you once if it can't be sure.</p>
     <div style="display:flex;gap:8px;margin-top:14px"><button class="btn primary" style="flex:1" id="sync">${icon('refresh', 17)}Sync now</button><button class="btn" id="disc">Disconnect</button></div>`;
-  $$('[data-map]', box).forEach(sel => sel.onchange = () => { const m = folderMap(); m[sel.dataset.map] = sel.value || undefined; store('folderMap', JSON.stringify(m)); toast('Saved'); });
   $('#sync', box).onclick = async e => { e.currentTarget.disabled = true; const r = await guard(() => syncFolder({ interactive: true })); if (r && r !== true) folderResultSheet(r); loadFolderCard(main); };
   $('#disc', box).onclick = async () => { await clearHandle(); toast('Folder disconnected — your files are untouched'); loadFolderCard(main); };
 }
@@ -1404,7 +1438,7 @@ function screenMore(main) {
         <div class="row" data-sw="wife@demo">${tile('user', '--c-rose', 'sm')}<div class="mid"><span class="t1">View as “Wife”</span><span class="t2">Check what's private vs shared</span></div></div>
         <div class="row" id="reset">${tile('refresh', '--c-gray', 'sm')}<div class="mid"><span class="t1">Reset demo data</span></div></div></div>` : ''}
       <button class="btn danger block" id="out" style="margin-top:22px">${icon('logout', 18)}Sign out</button>
-      <p class="tiny muted" style="text-align:center;margin-top:12px">${APP_NAME} v1.7.1 · ${isDemo ? 'demo mode' : 'connected'}</p>
+      <p class="tiny muted" style="text-align:center;margin-top:12px">${APP_NAME} v1.8 · ${isDemo ? 'demo mode' : 'connected'}</p>
     </div></div>`;
   loadIdentities(main);
   loadFolderCard(main);
