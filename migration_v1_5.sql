@@ -257,3 +257,26 @@ from (values
 ) as r(match_text, cat_name)
 join categories c on c.name = r.cat_name
 on conflict (household_id, match_text) do nothing;
+
+-- ---------------------------------------------------------------------
+-- Table permissions for signed-in users (newer Supabase projects don't add
+-- these automatically). Row Level Security still decides which rows each
+-- person can see or change. Nothing is granted to signed-out visitors.
+-- ---------------------------------------------------------------------
+grant usage on schema public to authenticated;
+grant select, insert, update, delete on all tables in schema public to authenticated;
+grant usage, select on all sequences in schema public to authenticated;
+grant execute on all functions in schema public to authenticated;
+revoke all on all tables in schema public from anon;
+
+-- v2.0 (Phase 0): rules per payee + direction, answers on questions
+alter table category_rules add column if not exists tags text[] not null default '{}';
+alter table category_rules add column if not exists direction text check (direction in ('debit', 'credit'));
+alter table category_rules drop constraint if exists category_rules_household_id_match_text_key;
+alter table category_rules drop constraint if exists category_rules_payee_direction_key;
+alter table category_rules add constraint category_rules_payee_direction_key unique nulls not distinct (household_id, match_text, direction);
+-- 2. Questions keep your answer: the choice, your note, and when.
+alter table notifications add column if not exists answer_choice text;
+alter table notifications add column if not exists answer text;
+alter table notifications add column if not exists answered_at timestamptz;
+grant select, insert, update, delete on category_rules, notifications to authenticated;

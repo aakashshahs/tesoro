@@ -1,10 +1,15 @@
 import { api, isDemo, AUTH_PROVIDERS } from './backend.js';
 import { readRows, detectHeader, guessMapping, buildTransactions } from './import.js';
-import { parseNarration } from './categorize.js';
+import { parseNarration, payeeKey, categorize } from './categorize.js';
 import { checkStatement, possibleDuplicates, pairTransfers } from './reconcile.js';
 import { ssyVerify } from './ssy.js';
 import { identifyStatement, matchAccount, isVerified, accountNameFor } from './identify.js';
+import { RELATIONS, parseNicknames, memberLabel } from './members.js';
+import { renderOnboarding, emptyOnboardingState, validateStep, memberRows, onboardingSteps } from './onboarding.js';
 import { READERS, kindLabel, readerFor } from './readers.js';
+import { PERIOD_TYPES, periodRange, stepAnchor, comparisonRange, monthsBetween, addMonths, fyOf, fyLabel } from './periods.js';
+import { summarize, byPeriod, completeness, sourceKey, sourceLabel } from './metrics.js';
+import { periodSwitcher, scopeSwitch, heroCard, statTile, barList, stackedBar, emptyState, money, chartTheme, seriesColors, skeleton as uiSkeleton } from './ui.js';
 import { AGENTS, LOG, STATE, onAgents, emit as aEmit, start as aStart, step as aStep, report as aRep, count as aCount } from './agents.js';
 import { icon } from './icons.js';
 import { parseSpoken, speechSupported, listen } from './voice.js';
@@ -35,21 +40,22 @@ const INSTITUTIONS = ['HDFC Bank', 'ICICI Bank', 'SBI', 'Axis Bank', 'Other'];
 const CAT_ICON = {
   'Household help': 'users', 'Electricity & gas': 'bulb', 'Mobile & internet': 'wifi', 'Building & society': 'building-estate', 'Home & furniture': 'home', 'Household supplies': 'home-2',
   'Groceries & food supplies': 'shopping-cart', 'Dining out & delivery': 'tools-kitchen-2',
-  'School fees – Mishka': 'school', 'School fees – Siona': 'school', 'Classes & activities': 'mood-kid', 'Books & supplies': 'list-details',
+  'School fees': 'school', 'Classes & activities': 'mood-kid', 'Books & supplies': 'list-details',
   'Clothes & accessories': 'shopping-bag', 'Personal care': 'scissors', 'Entertainment': 'movie', 'Gifts given': 'gift', 'Donations': 'heart-handshake', 'Subscriptions': 'device-tv',
   'Travel': 'plane', 'Fuel & local transport': 'car', 'Health & medical': 'pill',
   'Insurance premiums': 'shield-check', 'Taxes': 'receipt-tax', 'Loan EMIs': 'building-bank', 'Bank & demat charges': 'receipt-2',
   'Miscellaneous': 'category', 'Uncategorised': 'help-circle',
-  'Salary': 'moneybag', 'Reimbursements': 'arrow-back-up', 'Dividends': 'coins', 'Interest': 'pig-money', 'Refunds & cashback': 'receipt-refund', 'Gifts – Mishka': 'gift', 'Gifts – Siona': 'gift', 'Other income': 'cash',
+  'Salary': 'moneybag', 'Reimbursements': 'arrow-back-up', 'Dividends': 'coins', 'Interest': 'pig-money', 'Refunds & cashback': 'receipt-refund', 'Gifts received': 'gift', 'Other income': 'cash',
   'Sukanya Samriddhi': 'mood-kid', 'Mutual fund SIP': 'chart-pie-2', 'Gold': 'diamond', 'Other investments': 'chart-line',
   'Demat – Zerodha': 'chart-candle', 'Demat – HDFC Securities': 'chart-candle', 'Demat – other brokers': 'chart-candle',
   'Credit card bill': 'credit-card-pay', 'Self transfer': 'transfer', 'Cash withdrawal': 'cash-banknote', 'Family transfer': 'users',
 };
 const GROUP_COLOR = { Household: '--c-indigo', Food: '--c-orange', Education: '--c-violet', Lifestyle: '--c-rose', Travel: '--c-amber', Health: '--c-coral', Finance: '--c-teal', Other: '--c-gray', Income: '--c-mint', Investments: '--c-sky', Demat: '--c-indigo', Transfers: '--c-gray', Home: '--c-indigo', Bills: '--c-sky', Transport: '--c-amber', Kids: '--c-violet' };
-const CHART_VARS = ['--c-indigo', '--c-teal', '--c-amber', '--c-rose', '--c-violet', '--c-sky', '--c-orange', '--c-gray'];
+const CHART_VARS = ['--s1', '--s2', '--s3', '--s4', '--s5', '--s6', '--s-neutral'];   // series colours only — red and amber are kept for problems and warnings
+// Five destinations (plan v1.0): Settings sits behind the avatar; Import, Review, Search and Agents fold into these.
 const NAV = [
-  { id: 'home', i: 'home', l: 'Home' }, { id: 'txns', i: 'receipt-2', l: 'Expenses' }, { id: 'import', i: 'file-upload', l: 'Import' },
-  { id: 'invest', i: 'chart-pie-2', l: 'Invest' }, { id: 'more', i: 'settings', l: 'More' },
+  { id: 'home', i: 'home', l: 'Home' }, { id: 'txns', i: 'receipt-2', l: 'Spending' }, { id: 'invest', i: 'chart-pie-2', l: 'Investments' },
+  { id: 'statements', i: 'calendar-event', l: 'Statements' }, { id: 'alerts', i: 'bell', l: 'Inbox', badge: true },
 ];
 
 const PROVIDERS = {
@@ -63,7 +69,7 @@ const ymOf = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0'
 function store(k, v) { try { if (v === undefined) return localStorage.getItem('ft_' + k); if (v === null) localStorage.removeItem('ft_' + k); else localStorage.setItem('ft_' + k, v); } catch { return null; } }
 const S = {
   session: null, householdId: null, displayName: '', household: null, members: [], categories: [], accounts: [], rules: [], budgets: [], holdings: null,
-  month: ymOf(new Date()), scope: store('scope') || 'all', txCache: null, charts: [], txFilter: { q: '', cat: '', mode: '', tag: '' }, holder: 'All',
+  month: ymOf(new Date()), period: store('period') || 'month', scope: store('scope') || 'all', txCache: null, charts: [], txFilter: { q: '', cat: '', mode: '', tag: '' }, holder: 'All',
 };
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -91,7 +97,7 @@ const acct = id => S.accounts.find(a => a.id === id);
 const kindOf = c => c?.kind || (c?.is_transfer ? 'transfer' : c?.group_name === 'Income' ? 'income' : 'expense');
 const tKind = t => kindOf(cat(t.category_id));
 const isSpend = t => t.direction === 'debit' && tKind(t) === 'expense';
-// ---- tags: free-form labels on any transaction or investment, e.g. #goa2026, #mishka
+// ---- tags: free-form labels on any transaction or investment, e.g. #goa2026, #birthday
 const normTag = t => String(t || '').trim().replace(/^#+/, '').replace(/\s+/g, '-').toLowerCase().slice(0, 30);
 const tagsOf = x => Array.isArray(x?.tags) ? x.tags : [];
 const tagChips = (tags, cls = '') => tags.map(t => `<span class="tag ${cls}">#${esc(t)}</span>`).join('');
@@ -108,7 +114,7 @@ function tagEditor(root, initial = []) {
   const box = $('.tag-editor', root);
   const draw = () => {
     box.innerHTML = tags.map((t, i) => `<span class="tag on">#${esc(t)}<button type="button" data-rm="${i}" aria-label="Remove ${esc(t)}">×</button></span>`).join('')
-      + `<input class="tag-input" placeholder="${tags.length ? 'Add tag' : 'Add tags, e.g. goa2026, mishka'}" list="tag-list" enterkeyhint="done" aria-label="Add tag">`
+      + `<input class="tag-input" placeholder="${tags.length ? 'Add tag' : 'Add tags, e.g. goa2026, birthday'}" list="tag-list" enterkeyhint="done" aria-label="Add tag">`
       + `<datalist id="tag-list">${knownTags().filter(t => !tags.includes(t)).map(t => `<option value="${esc(t)}">`).join('')}</datalist>`;
     $$('[data-rm]', box).forEach(b => b.onclick = () => { tags.splice(+b.dataset.rm, 1); draw(); });
     const inp = $('.tag-input', box);
@@ -189,17 +195,30 @@ async function loadRef() {
     api.select('budgets', { eq: { household_id: hid } }),
   ]);
   Object.assign(S, { members, household: households[0], categories, accounts, rules, budgets });
+  try { S.familyMembers = await api.select('family_members', { eq: { household_id: hid } }); S.hasFamilyTable = true; }
+  catch { S.familyMembers = []; S.hasFamilyTable = false; }   // database not upgraded to v2.1 yet
+  try { const parts = await api.select('transactions', { notNull: 'split_of', select: 'split_of' }); S.splitParents = new Set(parts.map(x => x.split_of)); S.hasSplit = true; }
+  catch { S.splitParents = new Set(); S.hasSplit = false; }   // database not upgraded to v2.2 yet
   S.displayName = members.find(m => m.user_id === me())?.display_name || '';
 }
 async function txWindow() {
-  const from = mStart(addM(S.month, -5)), to = mEnd(S.month), key = from + '|' + to;
+  const R = curRange(), cmp = comparisonRange(R, { today: todayIso() });
+  const all = S.period === 'all';
+  const from = all ? null : [R.from, cmp?.range.from, addMonths(R.b, -11) + '-01'].filter(Boolean).sort()[0], to = R.to, key = S.period + '|' + from + '|' + to;
   if (S.txCache?.key === key) return S.txCache.rows;
-  const rows = await api.select('transactions', { gte: { txn_date: from }, lte: { txn_date: to }, order: ['txn_date', false] });
+  const rows = await api.select('transactions', all ? { lte: { txn_date: to }, order: ['txn_date', false] } : { gte: { txn_date: from }, lte: { txn_date: to }, order: ['txn_date', false] });
+  if (all && rows.length) S.firstMonth = rows.at(-1).txn_date.slice(0, 7);
   S.txCache = { key, rows };
   return rows;
 }
 const invalidate = () => { S.txCache = null; };
+// A split payment counts through its parts, never twice. Used by every screen that adds money up.
+function countable(rows) {
+  const parents = new Set(rows.filter(t => t.split_of).map(t => t.split_of));
+  return parents.size ? rows.filter(t => !parents.has(t.id)) : rows;
+}
 function scoped(rows) {
+  rows = countable(rows);
   if (S.scope === 'mine') return rows.filter(t => t.owner_id === me());
   if (S.scope === 'shared') return rows.filter(t => t.visibility === 'shared');
   return rows;
@@ -230,39 +249,37 @@ async function afterAuth() {
   S.householdId = mem[0].household_id;
   await guard(loadRef);
   render();
+  if (S.hasFamilyTable && !S.familyMembers.length && !store('setupDone:' + S.householdId)) setTimeout(setupSheet, 300);
   autoSync().finally(() => guard(runReconciliation));
 }
-function route() { const r = location.hash.replace(/^#\/?/, '').split('?')[0]; return NAV.some(n => n.id === r) || ['review', 'search', 'alerts', 'agents'].includes(r) ? r : 'home'; }
+function route() { const r = location.hash.replace(/^#\/?/, '').split('?')[0]; return NAV.some(n => n.id === r) || ['review', 'search', 'agents', 'import', 'more'].includes(r) ? r : 'home'; }
 const go = r => { if (route() === r) render(); else location.hash = '#' + r; };
 
 function render() {
   killCharts(); closeSheet();
   const r = route();
   const addLabel = r === 'invest' ? 'Add investment' : 'Add expense';
-  const navItem = n => `<a href="#${n.id}" class="${r === n.id ? 'active' : ''}" aria-label="${n.l}">${icon(n.i, 22)}<span>${n.l}</span></a>`;
+  const navItem = n => `<a href="#${n.id}" class="${r === n.id ? 'active' : ''}" aria-label="${n.l}">${icon(n.i, 22)}<span>${n.l}</span>${n.badge ? '<span class="nbadge hidden" data-badge></span>' : ''}</a>`;
   $('#app').innerHTML = `
     <div class="shell">
       <aside class="side">
         <div class="brand"><span class="brand-mark">₹</span>${APP_NAME}</div>
-        ${NAV.map(n => `<a href="#${n.id}" class="${r === n.id ? 'active' : ''}">${icon(n.i, 20)}${n.l}</a>`).join('')}
-        <a href="#search" class="${r === 'search' ? 'active' : ''}">${icon('search', 20)}Search</a>
-        <a href="#alerts" class="${r === 'alerts' ? 'active' : ''}">${icon('bell', 20)}Checks & alerts <span class="nbadge hidden" data-badge></span></a>
-        <a href="#agents" class="${r === 'agents' ? 'active' : ''}">${icon('sparkles', 20)}Agents</a>
+        ${NAV.map(n => `<a href="#${n.id}" class="${r === n.id ? 'active' : ''}">${icon(n.i, 20)}${n.l}${n.badge ? ' <span class="nbadge hidden" data-badge></span>' : ''}</a>`).join('')}
         <button class="btn primary" data-add>${icon('plus', 18)}${addLabel}</button>
-        <div class="foot"><span class="avatar sm">${esc(initials(S.displayName))}</span><div><b>${esc(S.displayName)}</b><div class="tiny muted">${esc(S.household?.name || '')}</div></div></div>
+        <a class="foot" href="#more" aria-label="Settings"><span class="avatar sm">${esc(initials(S.displayName))}</span><div><b>${esc(S.displayName)}</b><div class="tiny muted">${esc(S.household?.name || '')} · Settings</div></div></a>
       </aside>
       <div><main class="content" id="main"></main></div>
     </div>
-    <nav class="nav" aria-label="Main">
-      ${navItem(NAV[0])}${navItem(NAV[1])}
-      <button class="add" data-add aria-label="${addLabel}">${icon('plus', 26)}</button>
-      ${navItem(NAV[3])}${navItem(NAV[4])}
-    </nav>`;
+    <nav class="nav" aria-label="Main">${NAV.map(navItem).join('')}<button class="add" data-add aria-label="${addLabel}">${icon('plus', 26)}</button></nav>`;
   $$('[data-add]').forEach(b => b.onclick = () => { haptic(); r === 'invest' ? holdingSheet() : txnSheet(); });
   const main = $('#main');
   if (S.openAlerts != null) setTimeout(() => $$('[data-badge]').forEach(el => { el.textContent = S.openAlerts || ''; el.classList.toggle('hidden', !S.openAlerts); }), 0);
-  ({ home: screenHome, txns: screenTxns, import: screenImport, invest: screenInvest, more: screenMore, review: screenReview, search: screenSearch, alerts: screenAlerts, agents: screenAgents })[r](main);
+  ({ home: screenHome, txns: screenTxns, import: screenImport, invest: screenInvest, more: screenMore, review: screenReview, search: screenSearch, alerts: screenAlerts, agents: screenAgents, statements: screenStatements })[r](main);
 }
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && $('#sheet-root')?.innerHTML) { e.preventDefault(); closeSheet(); return; }
+  if (e.key === '/' && !/input|textarea|select/i.test(document.activeElement?.tagName || '')) { e.preventDefault(); go('search'); }
+});
 const demoBanner = () => isDemo ? `<div class="demo-banner">${icon('info-circle', 16)}Demo mode — sample data, saved only in this browser.</div>` : '';
 const head = (title, sub = '', right = '') => `${demoBanner()}<div class="page-head"><div class="grow">${sub ? `<div class="sub">${sub}</div>` : ''}<h1>${title}</h1></div>${right}</div>`;
 const skeleton = () => `<div class="sk" style="height:220px;border-radius:22px"></div><div class="sk" style="height:70px;margin-top:16px"></div><div class="sk" style="height:260px;margin-top:16px;border-radius:22px"></div>`;
@@ -312,172 +329,119 @@ function renderOnboard() {
 }
 
 // ------------------------------------------------------------------ shared controls
+// ------------------------------------------------------------------ PERIOD CONTROLS (month · quarter · half · FY · year · all)
+const todayIso = () => isoDate(new Date());
+const curRange = () => periodRange(S.period, S.month, { today: todayIso(), firstMonth: S.firstMonth });
 function controls({ scope = true } = {}) {
-  return `<div class="toolbar">
-    <div class="month"><button data-m="-1" aria-label="Previous month">${icon('chevron-left', 18)}</button><span>${mLabel(S.month, true)} ${S.month.slice(0, 4)}</span><button data-m="1" aria-label="Next month">${icon('chevron-right', 18)}</button></div>
-    ${scope ? `<div class="seg">${[['all', 'All'], ['mine', 'Mine'], ['shared', 'Shared']].map(([v, l]) => `<button data-scope="${v}" class="${S.scope === v ? 'on' : ''}">${l}</button>`).join('')}</div>` : ''}
-  </div>`;
+  const r = curRange();
+  return `<div class="toolbar">${periodSwitcher({ types: PERIOD_TYPES, current: S.period, label: r.label, canStep: S.period !== 'all' })}${scope ? scopeSwitch({ current: S.scope }) : ''}</div>`;
 }
 function wireControls(main, rerender) {
-  $$('[data-m]', main).forEach(b => b.onclick = () => { S.month = addM(S.month, +b.dataset.m); rerender(); });
+  $$('[data-step]', main).forEach(b => b.onclick = () => { S.month = stepAnchor(S.period, S.month, +b.dataset.step); rerender(); });
+  $$('[data-period]', main).forEach(b => b.onclick = () => { S.period = b.dataset.period; store('period', S.period); rerender(); });
   $$('[data-scope]', main).forEach(b => b.onclick = () => { S.scope = b.dataset.scope; store('scope', S.scope); rerender(); });
 }
+const catsById = () => Object.fromEntries(S.categories.map(c => [c.id, c]));
+const acctsById = () => Object.fromEntries(S.accounts.map(a => [a.id, a]));
 
-// ------------------------------------------------------------------ HOME
+/** What statements are loaded, per account, for the completeness note (tracking starts at each account's first statement). */
+async function loadCoverage() {
+  if (S.coverage && Date.now() - S.coverage.at < 60000) return S.coverage.list;
+  const batches = (await api.select('import_batches', { eq: { owner_id: me() } }).catch(() => [])).filter(b => b.period_from && b.period_to && b.account_id);
+  const list = [];
+  for (const a of S.accounts.filter(a => a.owner_id === me() && (a.type === 'bank' || a.type === 'credit_card'))) {
+    const bs = batches.filter(b => b.account_id === a.id).sort((x, y) => (x.period_from < y.period_from ? -1 : 1));
+    if (!bs.length) continue;
+    list.push({ sourceId: a.id, name: `${a.name}${a.last4 && !a.name.includes(a.last4) ? ' ··' + a.last4 : ''}`, type: a.type, ranges: bs.map(b => ({ from: b.period_from, to: b.period_to })), statements: bs.map(b => b.period_to), firstLoaded: bs[0].period_from, closed: a.closed_on || null });
+  }
+  S.coverage = { at: Date.now(), list };
+  return list;
+}
+
+const srcName = (k, A) => k.startsWith('mode:') ? modeOf(k.slice(5)).l : sourceLabel(k, A);
+// "Paid from" for display: same-named sources merged, modes in plain words, top five + "Other".
+function paidFrom(bySource) {
+  const by = {};
+  for (const x of bySource) {
+    if (!(x.amount > 0)) continue;
+    const label = x.sourceKey.startsWith('mode:') ? modeOf(x.sourceKey.slice(5)).l : x.label;
+    by[label] = (by[label] || 0) + x.amount;
+  }
+  const list = Object.entries(by).sort((a, b) => b[1] - a[1]).map(([label, value]) => ({ label, value }));
+  const rest = list.slice(5).reduce((a, x) => a + x.value, 0);
+  return [...list.slice(0, 5), ...(rest > 0 ? [{ label: 'Other', value: rest, color: '--s-neutral' }] : [])];
+}
+
+// ------------------------------------------------------------------ HOME (one hero number, one job: how am I doing this period?)
 async function screenHome(main) {
   killCharts();
-  const header = head(esc(S.displayName || 'Hello'), greeting(), `<button class="icon-btn" data-go="search" aria-label="Search everything">${icon('search', 20)}</button><button class="icon-btn bell" data-go="alerts" aria-label="Checks and alerts">${icon('bell', 20)}<span class="nbadge hidden" data-badge></span></button><button class="avatar" aria-label="Settings" data-go="more">${esc(initials(S.displayName))}</button>`);
-  main.innerHTML = header + controls() + skeleton();
+  const header = head(esc(S.displayName || 'Hello'), greeting(), `<button class="icon-btn" data-go="search" aria-label="Search everything">${icon('search', 20)}</button><button class="icon-btn bell" data-go="alerts" aria-label="Inbox">${icon('bell', 20)}<span class="nbadge hidden" data-badge></span></button><button class="avatar" aria-label="Settings" data-go="more">${esc(initials(S.displayName))}</button>`);
+  main.innerHTML = header + controls() + uiSkeleton('hero') + uiSkeleton('chart');
   wireControls(main, () => screenHome(main));
-  const rows = await guard(txWindow);
+  const [rows, coverage] = await Promise.all([guard(txWindow), guard(loadCoverage)]);
   if (!rows) return;
-  const all = scoped(rows);
-  const prevM = addM(S.month, -1);
-  const inMonth = all.filter(t => t.txn_date.startsWith(S.month));
-  const spend = inMonth.filter(isSpend);
-  const total = sum(spend);
-  const isCurrent = S.month === ymOf(new Date());
-  const daysInMonth = +mEnd(S.month).slice(8);
-  const daysGone = isCurrent ? new Date().getDate() : daysInMonth;
-  const perDay = total / Math.max(daysGone, 1);
-  const prevSpend = all.filter(t => t.txn_date.startsWith(prevM) && isSpend(t));
-  const prevSame = sum(prevSpend.filter(t => +t.txn_date.slice(8) <= daysGone));
-  const delta = prevSame ? ((total - prevSame) / prevSame) * 100 : null;
-  const received = sum(inMonth.filter(t => t.direction === 'credit' && tKind(t) === 'income'));
-  const inv = flow(inMonth, 'investment'), dem = flow(inMonth, 'demat'), fam = inMonth.filter(t => cat(t.category_id)?.name === 'Family transfer');
-
-  // cumulative curves
-  const cum = (list, days) => { let run = 0; return Array.from({ length: days }, (_, i) => (run += sum(list.filter(t => +t.txn_date.slice(8) === i + 1)))); };
-  const curThis = cum(spend, daysGone);
-  const curPrev = cum(prevSpend, Math.min(daysInMonth, +mEnd(prevM).slice(8)));
-
-  // category breakdown
-  const byCat = {};
-  spend.forEach(t => { const k = t.category_id || 'none'; byCat[k] = (byCat[k] || 0) + Number(t.amount); });
-  const catRows = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
-  const top = catRows.slice(0, 6), rest = catRows.slice(6);
-  if (rest.length) top.push(['other', sum(rest, r => r[1])]);
-  const colorFor = i => cssVar(CHART_VARS[i % CHART_VARS.length]);
-
-  // payment modes
-  const byMode = {};
-  spend.forEach(t => { byMode[t.payment_mode] = (byMode[t.payment_mode] || 0) + Number(t.amount); });
-  const modeRows = Object.entries(byMode).sort((a, b) => b[1] - a[1]);
-
-  // trend
-  const months = Array.from({ length: 6 }, (_, i) => addM(S.month, i - 5));
-  const trend = months.map(m => sum(all.filter(t => t.txn_date.startsWith(m) && isSpend(t))));
-  const avg6 = sum(trend.slice(0, 5).map(v => ({ amount: v }))) / Math.max(trend.slice(0, 5).filter(Boolean).length, 1);
-
-  // budgets
-  const monthVisible = rows.filter(t => t.txn_date.startsWith(S.month) && isSpend(t));
-  const budgets = S.budgets.map(b => {
-    const spent = sum(monthVisible.filter(t => (b.owner_id ? t.owner_id === me() : t.visibility === 'shared') && (!b.category_id || t.category_id === b.category_id)));
-    const pct = (spent / b.monthly_amount) * 100;
-    return { ...b, spent, pct, c: cat(b.category_id), label: b.category_id ? cat(b.category_id)?.name || '—' : 'Overall', who: b.owner_id ? 'Only me' : 'Household' };
-  }).sort((a, b) => b.pct - a.pct);
-
-  // insights
-  const recurring = findRecurring(all.filter(isSpend));
-  const uncId = S.categories.find(c => c.name === 'Uncategorised')?.id;
-  const unc = inMonth.filter(t => !t.category_id || t.category_id === uncId).length;
-  const insights = [];
-  budgets.filter(b => b.pct >= b.alert_pct).forEach(b => insights.push({ kind: b.pct >= 100 ? 'alert' : 'warn', i: 'target', t: `${b.label} budget ${b.pct >= 100 ? 'exceeded' : 'almost used'}`, p: `${fmt(b.spent)} of ${fmt(b.monthly_amount)} (${Math.round(b.pct)}%) · ${b.who}`, go: 'more' }));
-  if (S.folderNeedsPermission) insights.unshift({ kind: 'info', i: 'folder', t: 'Sync your statements folder', p: 'Tap to let Tesoro read the TESORO folder on this laptop.', folder: 'sync' });
-  if (folderTodo(S.folderResult)) insights.unshift({ kind: 'warn', i: 'folder', t: `${folderTodo(S.folderResult)} statement item${folderTodo(S.folderResult) > 1 ? 's' : ''} need you`, p: 'New formats to set up once, or files Tesoro can\'t read yet.', folder: 'result' });
+  const all = scoped(rows), C = catsById(), A = acctsById(), today = todayIso();
+  const R = curRange(), cmp = comparisonRange(R, { today });
+  const sm = summarize(all, C, A, R), prev = cmp ? summarize(all, C, A, cmp) : null;
+  const delta = prev && prev.netSpent ? ((sm.netSpent - prev.netSpent) / prev.netSpent) * 100 : null;
+  const comp = completeness(R, coverage || [], { today });
+  // running total: by day within a month, by month for longer periods
+  const byDay = R.type === 'month';
+  const keys = rr => byDay ? Array.from({ length: rr.totalDays }, (_, i) => addDays(rr.from, i)) : rr.months;
+  const spendIn = (list, k) => summarize(list.filter(t => byDay ? t.txn_date === k : t.txn_date.startsWith(k)), C, A, { inRange: () => true }).netSpent;
+  const runCum = (rr, stop) => { let run = 0; return keys(rr).filter(k => !stop || k <= stop).map(k => (run += spendIn(all, k))); };
+  const curThis = runCum(R, byDay ? today : today.slice(0, 7)), curPrev = cmp ? runCum(cmp.range) : [];
+  // bars: the period's months (or the 12 months up to it); all time grouped by financial year
+  let groups;
+  if (R.type === 'all' && R.months.length > 24) { const ys = [...new Set(R.months.map(m => fyOf(m)))]; groups = ys.map(y => ({ key: fyLabel(y), label: fyLabel(y).replace('FY ', ''), test: d => d >= `${y}-04-01` && d <= `${y + 1}-03-31` })); }
+  else { const ms = R.months.length >= 3 ? R.months : monthsBetween(addMonths(R.b, -11), R.b); groups = ms.map(m => ({ key: m, label: mLabel(m, true) + (ms.length > 12 ? ' ' + m.slice(2, 4) : ''), test: d => d.startsWith(m) })); }
+  const bars = byPeriod(all, C, groups);
+  // needs-you strip: one line, only what is waiting
   const toReview = rows.filter(t => t.needs_review && t.owner_id === me()).length;
-  if (toReview) insights.unshift({ kind: 'warn', i: 'tag', t: `${toReview} transaction${toReview > 1 ? 's' : ''} need you`, p: "Tesoro wasn't sure what these were for. Answer once per payee and it remembers.", go: 'review' });
-  else if (unc) insights.push({ kind: 'warn', i: 'tag', t: `${unc} to categorise`, p: 'Tag them once — the app learns for future imports.', go: 'txns', unc: true });
-  const prevByCat = {};
-  prevSpend.filter(t => +t.txn_date.slice(8) <= daysGone).forEach(t => { prevByCat[t.category_id] = (prevByCat[t.category_id] || 0) + Number(t.amount); });
-  const jumps = Object.entries(byCat).filter(([k, v]) => prevByCat[k] && v - prevByCat[k] > 500).map(([k, v]) => [k, (v - prevByCat[k]) / prevByCat[k] * 100, v - prevByCat[k]]).filter(x => x[1] >= 20).sort((a, b) => b[2] - a[2]);
-  if (jumps[0]) insights.push({ kind: 'info', i: 'trending-up', t: `${cat(jumps[0][0])?.name || 'A category'} up ${Math.round(jumps[0][1])}%`, p: `${fmt(jumps[0][2])} more than this point last month.`, go: 'txns', cat: jumps[0][0] });
-  if (recurring.length) insights.push({ kind: 'info', i: 'repeat', t: `${fmt(sum(recurring))}/month recurring`, p: `${recurring.length} repeating payments, like ${recurring.slice(0, 2).map(r => r.name).join(' and ')}.` });
-  if (!insights.length) insights.push({ kind: 'info', i: 'sparkles', t: 'All calm this month', p: 'No budget alerts and nothing unusual so far.' });
-
-  const recent = inMonth.slice(0, 5);
-
+  const needs = [S.openAlerts && { n: S.openAlerts, t: S.openAlerts === 1 ? 'question in your Inbox' : 'questions in your Inbox', go: 'alerts', tone: 'question' },
+    toReview && { n: toReview, t: 'to categorise', go: 'review', tone: 'warn' },
+    !comp.complete && { n: comp.notes.length, t: comp.notes.length === 1 ? 'statement gap in this period' : 'statement gaps in this period', go: 'statements', tone: 'bad' }].filter(Boolean);
+  const uncSpent = sm.byCategory.filter(c => !c.categoryId || cat(c.categoryId)?.name === 'Uncategorised').reduce((a, c) => a + c.net, 0);
+  const top = sm.byCategory.filter(c => c.net > 0).slice(0, 6);
+  const other = sm.byCategory.filter(c => c.net > 0).slice(6).reduce((a, c) => a + c.net, 0);
+  const prevName = cmp?.label || '';
   main.innerHTML = header + controls() + `
-  <div class="cols"><div>
-    <div class="card hero">
-      <div class="label">${icon('wallet', 15)}Spent in ${mLabel(S.month, true)} · ${{ all: 'all you can see', mine: 'just you', shared: 'household' }[S.scope]}</div>
-      <div class="big">${bigNum(total)}</div>
-      ${delta === null ? '' : `<span class="delta ${delta > 0 ? 'up' : 'down'}">${icon(delta > 0 ? 'arrow-up-right' : 'arrow-down-left', 14)}${Math.abs(delta).toFixed(0)}% vs ${mLabel(prevM, true)}</span>`}
-      <div class="spark"><canvas id="c-spark" aria-label="Cumulative spending this month versus last month"></canvas></div>
-      <div class="hero-stats">
-        <div><span>Per day</span><b>${fmt(perDay)}</b></div>
-        <div><span>${isCurrent ? 'Projected' : '6-mo avg'}</span><b>${fmt(isCurrent ? perDay * daysInMonth : avg6)}</b></div>
-        <div><span>Money in</span><b>${fmt(received)}</b></div>
+    ${needs.length ? `<div class="needs">${needs.map(x => `<button class="need tone-${x.tone}" data-go="${x.go}"><span class="need-n num">${x.n}</span><span>${esc(x.t)}</span>${icon('chevron-right', 16)}</button>`).join('')}</div>` : ''}
+    <div class="cols"><div>
+      ${heroCard({ label: `Spent · ${R.label}${R.isRunning && R.type !== 'all' ? ` · to date (${R.elapsedDays} of ${R.totalDays} days)` : ''}`, value: sm.netSpent,
+        delta: delta == null ? null : { pct: delta, up: delta > 0, label: prevName },
+        note: [uncSpent >= 1 ? `Includes ${money(uncSpent)} not yet categorised — some may be transfers or card bills. Answer in Review.` : '', comp.complete ? '' : `Incomplete · ${comp.notes[0].text}${comp.notes.length > 1 ? ` (+${comp.notes.length - 1} more)` : ''}`].filter(Boolean).join(' · '),
+        chartId: 'c-spark',
+        statsHtml: [statTile({ label: 'Money in', value: sm.income }), statTile({ label: 'Invested', value: sm.invested }), statTile({ label: 'Left over', value: sm.leftOver, sub: sm.income <= 0 ? 'no money in yet' : sm.leftOver >= 0 ? `${Math.round(sm.savingsRate * 100)}% of money in` : 'spent more than came in', tone: sm.leftOver >= 0 ? 'good' : 'bad' })].join('') })}
+      <div class="card"><div class="card-head"><h2>${R.type === 'all' && groups.length && !/^\d{4}-/.test(groups[0].key) ? 'Year by year' : R.months.length >= 3 ? 'Month by month' : 'Last 12 months'}</h2><div class="key"><span><i style="background:var(--s1)"></i>Spent</span><span><i style="background:var(--s2)"></i>Money in</span></div></div>
+        <div class="chart-box tall"><canvas id="c-trend" role="img" aria-label="Spent and money in by period"></canvas></div></div>
+    </div><div>
+      <div class="card"><div class="card-head"><h2>Where it went</h2><button class="link" data-go="txns">All ${icon('chevron-right', 15)}</button></div>
+        ${top.length ? barList([...top.map(c => ({ label: C[c.categoryId]?.name || 'Uncategorised', value: c.net, sub: `${Math.round(c.net / sm.netSpent * 100)}% of spending`, attrs: { 'data-cat': c.categoryId || '' } })), ...(other > 0 ? [{ label: 'Everything else', value: other }] : [])])
+          : emptyState({ iconHtml: icon('receipt-2', 24), title: 'No spending in this period', text: 'Add an expense with + or bring in a statement from the Statements screen.' })}
       </div>
-    </div>
-    <div class="quick">
-      <button data-q="add"><span class="q">${icon('plus', 22)}</span>Add</button>
-      <button data-q="import"><span class="q">${icon('file-upload', 22)}</span>Import</button>
-      <button data-q="speak"><span class="q">${icon('microphone', 22)}</span>Speak</button>
-      <button data-q="budget"><span class="q">${icon('target', 22)}</span>Budget</button>
-    </div>
-    <div class="card"><div class="card-head"><h2>Money flows</h2><span class="tiny muted">kept out of spending</span></div>
-      <div class="kpis" style="margin:0">
-        <div class="kpi"><span>Income</span><b class="good">${fmtShort(received)}</b></div>
-        <div class="kpi"><span>Invested (SIP, SSY, gold)</span><b>${fmtShort(inv.net)}</b></div>
-        <div class="kpi"><span>Demat net (out − back)</span><b>${dem.net >= 0 ? '' : '−'}${fmtShort(Math.abs(dem.net))}</b><span class="tiny">${fmtShort(dem.out)} out · ${fmtShort(dem.in)} back</span></div>
-        <div class="kpi"><span>Family transfers</span><b>${fmtShort(sum(fam.filter(t => t.direction === 'debit')) - sum(fam.filter(t => t.direction === 'credit')))}</b></div>
+      ${sm.bySource.length ? `<div class="card"><div class="card-head"><h2>Paid from</h2><span class="tiny muted">card purchases count on the card</span></div>${stackedBar(paidFrom(sm.bySource))}
+        ${sm.cash.unaccounted > 0 ? `<p class="tiny muted" style="margin:10px 0 0">${money(sm.cash.unaccounted)} of cash withdrawn isn't explained yet — add cash expenses with + so it shows where it went.</p>` : ''}</div>` : ''}
+      <div class="card"><div class="card-head"><h2>Recent</h2><button class="link" data-go="txns">See all ${icon('chevron-right', 15)}</button></div>
+        ${all.filter(t => R.inRange(t.txn_date)).length ? `<div class="list">${all.filter(t => R.inRange(t.txn_date)).slice(0, 5).map(txRow).join('')}</div>` : '<p class="small muted">Nothing in this period yet.</p>'}
       </div>
-    </div>
-    <div class="section-title"><h2>Insights</h2></div>
-    <div class="insights">${insights.map((x, i) => `<button class="insight k-${x.kind}" data-ins="${i}"><span class="ib">${icon(x.i, 19)}</span><div><b>${esc(x.t)}</b><p>${esc(x.p)}</p></div></button>`).join('')}</div>
-    <div class="card"><div class="card-head"><h2>Where it went</h2><button class="link" data-go="txns">All ${icon('chevron-right', 15)}</button></div>
-      ${total ? `<div class="donut-wrap"><canvas id="c-cat"></canvas><div class="donut-center"><div><b>${fmtShort(total)}</b><span>${spend.length} payments</span></div></div></div>
-        ${top.map(([k, v], i) => { const c = k === 'other' ? null : cat(k); return `<div class="brk">${k === 'other' ? tile('category', '--c-gray', 'sm') : catTile(c, 'sm')}<div class="mid"><div class="top"><span>${esc(k === 'other' ? 'Everything else' : c?.name || 'Uncategorised')}</span><span>${fmt(v)}</span></div><div class="meter"><i style="width:${(v / top[0][1]) * 100}%;background:${colorFor(i)}"></i></div></div><span class="tiny muted num" style="width:34px;text-align:right">${Math.round(v / total * 100)}%</span></div>`; }).join('')}`
-      : `<div class="empty"><span class="tile">${icon('receipt-2', 26)}</span><h2>No spending yet</h2><p class="small">Tap + to add an expense or import a statement.</p></div>`}
-    </div>
-    <div class="card"><div class="card-head"><h2>6-month trend</h2><span class="tiny muted">avg ${fmtShort(avg6)}</span></div><div class="chart-box"><canvas id="c-trend"></canvas></div></div>
-  </div><div>
-    <div class="card"><div class="card-head"><h2>Budgets</h2><button class="link" data-q="budget">${icon('plus', 15)} Add</button></div>
-      ${budgets.length ? `<div class="rings">${budgets.map(b => { const col = b.pct >= 100 ? '--bad' : b.pct >= b.alert_pct ? '--warn' : '--accent'; return `<div class="ring-card" data-bud="${b.id}"><div class="ring" style="--p:${Math.min(b.pct, 100)};--c:var(${col})"><span>${Math.round(b.pct)}%</span></div><div><b>${esc(b.label)}</b><small>${fmtShort(b.spent)} of ${fmtShort(b.monthly_amount)}</small></div></div>`; }).join('')}</div>
-        <p class="tiny muted" style="margin-top:10px">Household budgets count shared expenses; personal ones count only yours.</p>`
-      : `<p class="small muted">Set a monthly limit for groceries, dining or overall spending — you'll get a heads-up at 80%.</p>`}
-    </div>
-    <div class="card"><div class="card-head"><h2>Recent</h2><button class="link" data-go="txns">See all ${icon('chevron-right', 15)}</button></div>
-      ${recent.length ? `<div class="list">${recent.map(txRow).join('')}</div>` : '<p class="small muted">Nothing this month yet.</p>'}
-    </div>
-    ${total ? `<div class="card"><div class="card-head"><h2>How you paid</h2></div>
-      <div class="stack-bar">${modeRows.map(([k, v]) => `<i style="flex:${v};background:var(${MODE_COLOR[k] || '--c-gray'})" title="${esc(modeOf(k).l)}"></i>`).join('')}</div>
-      <div class="legend">${modeRows.map(([k, v]) => `<div><span class="dot" style="background:var(${MODE_COLOR[k] || '--c-gray'})"></span><span class="nm">${esc(modeOf(k).l)}</span><b>${fmtShort(v)}</b></div>`).join('')}</div></div>` : ''}
-    <div class="card"><div class="card-head"><h2>Recurring</h2><span class="tiny muted">3+ of last 6 months</span></div>
-      ${recurring.length ? `<div class="list">${recurring.map(r => `<div class="row" style="cursor:default">${tile(modeOf(r.mode).i, MODE_COLOR[r.mode] || '--c-gray', 'sm')}<div class="mid"><span class="t1">${esc(r.name)}</span><span class="t2">${r.months} months · ${esc(modeOf(r.mode).l)}</span></div><div class="amt">${fmt(r.amount)}<small class="muted">/month</small></div></div>`).join('')}</div>`
-      : '<p class="small muted">Subscriptions and repeating bills show up here once a few months are in.</p>'}
-    </div>
-  </div></div>`;
+    </div></div>`;
   wireControls(main, () => screenHome(main));
   wireTxRows(main, rows);
   $$('[data-go]', main).forEach(b => b.onclick = () => go(b.dataset.go));
-  $$('[data-q]', main).forEach(b => b.onclick = () => ({ add: () => txnSheet(), speak: () => voiceSheet(), import: () => go('import'), budget: () => budgetSheet(null, () => render()), invest: () => go('invest') })[b.dataset.q]());
-  $$('[data-bud]', main).forEach(el => el.onclick = () => budgetSheet(S.budgets.find(b => b.id === el.dataset.bud), () => render()));
-  $$('[data-ins]', main).forEach(b => b.onclick = () => {
-    const x = insights[+b.dataset.ins];
-    if (x.folder === 'sync') { guard(() => syncFolder({ interactive: true })).then(r => { if (r && r !== true) { folderResultSheet(r); } }); return; }
-    if (x.folder === 'result') { folderResultSheet(S.folderResult); return; }
-    if (x.unc) S.txFilter = { q: '', cat: uncId || '', mode: '' };
-    if (x.cat) S.txFilter = { q: '', cat: x.cat, mode: '' };
-    if (x.go) go(x.go);
-  });
-
-  const accent = cssVar('--accent');
-  chart('c-spark', {
-    type: 'line',
-    data: { labels: Array.from({ length: Math.max(curPrev.length, curThis.length) }, (_, i) => i + 1), datasets: [
-      { data: curThis, borderColor: accent, borderWidth: 2.5, tension: .35, pointRadius: 0, fill: true,
-        backgroundColor: ctx => { const { chart: c } = ctx; if (!c.chartArea) return 'transparent'; const g = c.ctx.createLinearGradient(0, c.chartArea.top, 0, c.chartArea.bottom); g.addColorStop(0, accent + '55'); g.addColorStop(1, accent + '00'); return g; } },
-      { data: curPrev, borderColor: 'rgba(154,164,189,.55)', borderWidth: 1.5, borderDash: [4, 4], tension: .35, pointRadius: 0, fill: false },
-    ] },
-    options: { maintainAspectRatio: false, interaction: { intersect: false, mode: 'index' }, scales: { x: { display: false }, y: { display: false, beginAtZero: true } },
-      plugins: { legend: { display: false }, tooltip: { callbacks: { title: c => `Day ${c[0].label}`, label: c => `${c.datasetIndex ? mLabel(prevM, true) : mLabel(S.month, true)}: ${fmt(c.raw)}` } } } },
-  });
-  chart('c-trend', { type: 'bar', data: { labels: months.map(m => mLabel(m, true)), datasets: [{ data: trend, backgroundColor: months.map(m => m === S.month ? accent : cssVar('--line')), borderRadius: 10, borderSkipped: false, maxBarThickness: 36 }] },
-    options: { maintainAspectRatio: false, plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => fmt(c.raw) } } }, scales: { y: { ticks: { callback: v => fmtShort(v), maxTicksLimit: 5 }, grid: { drawTicks: false }, border: { display: false } }, x: { grid: { display: false }, border: { display: false } } } } });
-  if (total) chart('c-cat', { type: 'doughnut', data: { labels: top.map(([k]) => k === 'other' ? 'Everything else' : cat(k)?.name || 'Uncategorised'), datasets: [{ data: top.map(r => r[1]), backgroundColor: top.map((_, i) => colorFor(i)), borderWidth: 0, borderRadius: 6, spacing: 3 }] },
-    options: { maintainAspectRatio: false, cutout: '76%', plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => `${c.label}: ${fmt(c.raw)}` } } } } });
+  $$('[data-cat]', main).forEach(el => el.onclick = () => { S.txFilter = { ...S.txFilter, q: '', cat: el.dataset.cat, mode: '', src: '' }; go('txns'); });
+  chartTheme(window.Chart);
+  const [s1, s2] = seriesColors();
+  chart('c-spark', { type: 'line', data: { labels: keys(cmp && curPrev.length > curThis.length ? cmp.range : R).map((_, i) => i + 1), datasets: [
+      { data: curThis, borderColor: s1, borderWidth: 2.5, tension: .3, pointRadius: 0, fill: false },
+      { data: curPrev, borderColor: cssVar('--muted'), borderWidth: 1.5, borderDash: [4, 4], tension: .3, pointRadius: 0, fill: false }] },
+    options: { interaction: { intersect: false, mode: 'index' }, scales: { x: { display: false }, y: { display: false, beginAtZero: true } },
+      plugins: { tooltip: { callbacks: { title: c => byDay ? `Day ${c[0].label}` : `Month ${c[0].label}`, label: c => `${c.datasetIndex ? prevName.replace(/^vs /, '') : 'This period'}: ${money(c.raw)}` } } } } });
+  chart('c-trend', { type: 'bar', data: { labels: groups.map(g => g.label), datasets: [
+      { label: 'Spent', data: bars.map(b => b.netSpent), backgroundColor: s1, borderRadius: 6, maxBarThickness: 18 },
+      { label: 'Money in', data: bars.map(b => b.income), backgroundColor: s2, borderRadius: 6, maxBarThickness: 18 }] },
+    options: { interaction: { intersect: false, mode: 'index' }, plugins: { tooltip: { callbacks: { label: c => `${c.dataset.label}: ${money(c.raw)}` } } },
+      scales: { y: { beginAtZero: true, ticks: { callback: v => money(v, { compact: true }), maxTicksLimit: 5 }, border: { display: false } }, x: { grid: { display: false }, border: { display: false } } } } });
 }
 
 function findRecurring(rows) {
@@ -507,20 +471,42 @@ function txRow(t) {
   const rv = t.needs_review ? `<span class="badge" style="background:color-mix(in srgb, var(--warn) 18%, transparent);color:var(--warn)">Review</span>` : '';
   return `<div class="row" data-tx="${t.id}">${catTile(c)}
     <div class="mid"><span class="t1">${esc(t.merchant || t.description || c?.name || 'Expense')}</span>
-    <span class="t2">${icon(modeOf(t.payment_mode).i, 13)}${esc(modeOf(t.payment_mode).l)} · ${esc(c?.name || 'Uncategorised')} ${who}${rv}${icon(t.visibility === 'shared' ? 'users' : 'lock', 12)}</span>${tagsOf(t).length ? `<span class="tags">${tagChips(tagsOf(t))}</span>` : ''}</div>
+    <span class="t2">${icon(modeOf(t.payment_mode).i, 13)}${esc(modeOf(t.payment_mode).l)} · ${esc(c?.name || 'Uncategorised')} ${t.split_of ? '<span class="badge">Part of a split</span>' : ''}${who}${rv}${icon(t.visibility === 'shared' ? 'users' : 'lock', 12)}</span>${tagsOf(t).length ? `<span class="tags">${tagChips(tagsOf(t))}</span>` : ''}</div>
     <div class="amt ${t.direction === 'credit' ? 'credit' : ''}">${t.direction === 'credit' ? '+' : '−'}${fmt(t.amount)}</div></div>`;
 }
-function wireTxRows(root, rows) { $$('[data-tx]', root).forEach(el => el.onclick = () => txnSheet(rows.find(t => t.id === el.dataset.tx))); }
+function wireTxRows(root, rows) {
+  $$('[data-tx]', root).forEach(el => el.onclick = async () => {
+    const t = rows.find(x => x.id === el.dataset.tx);
+    if (t?.split_of) {   // a part is changed only through its split, so the parts always add up to the payment
+      const parent = rows.find(x => x.id === t.split_of) || (await guard(() => api.select('transactions', { eq: { id: t.split_of } })))?.[0];
+      return parent ? splitSheet(parent) : toast('The payment this part belongs to was not found', true);
+    }
+    txnSheet(t);
+  });
+}
 
 // ------------------------------------------------------------------ EXPENSES
 async function screenTxns(main) {
-  const header = head('Expenses', mLabel(S.month), `<button class="icon-btn" data-go="search" aria-label="Search everything">${icon('search', 20)}</button><button class="icon-btn" data-voice aria-label="Add by voice">${icon('microphone', 20)}</button><button class="icon-btn" data-go="import" aria-label="Import statement">${icon('file-upload', 20)}</button>`);
+  const header = head('Spending', 'Where did the money go?', `<button class="icon-btn" data-go="search" aria-label="Search everything">${icon('search', 20)}</button><button class="icon-btn" data-voice aria-label="Add by voice">${icon('microphone', 20)}</button><button class="icon-btn" data-go="import" aria-label="Import statement">${icon('file-upload', 20)}</button>`);
   main.innerHTML = header + controls() + skeleton();
   wireControls(main, () => screenTxns(main));
   const rows = await guard(txWindow);
   if (!rows) return;
-  const f = S.txFilter;
-  const monthRows = scoped(rows).filter(t => t.txn_date.startsWith(S.month));
+  const f = S.txFilter; f.src ??= '';
+  const Rg = curRange(), C = catsById(), A = acctsById(), cmp = comparisonRange(Rg, { today: todayIso() });
+  const monthRows = scoped(rows).filter(t => Rg.inRange(t.txn_date));
+  const sm = summarize(scoped(rows), C, A, Rg), prevSm = cmp ? summarize(scoped(rows), C, A, cmp) : null;
+  const prevBy = Object.fromEntries((prevSm?.byCategory || []).map(c => [c.categoryId, c.net]));
+  const srcKeys = [...new Set(monthRows.map(sourceKey))];
+  const positive = sm.byCategory.filter(c => c.net > 0), restNet = sm.netSpent - positive.slice(0, 8).reduce((a, c) => a + c.net, 0);
+  const catCards = positive.slice(0, 8).map(c => {
+    const p = prevBy[c.categoryId], ch = p ? Math.round((c.net - p) / p * 100) : null;
+    const by = Object.entries(sm.byCategorySource[c.categoryId] || {}).filter(([, v]) => v > 0).sort((x, y) => y[1] - x[1]);
+    const chg = ch == null || ch === 0 ? '' : `${ch > 0 ? '▲' : '▼'} ${Math.abs(ch)}% vs ${cmp.range.shortLabel} · `;
+    return { label: C[c.categoryId]?.name || 'Uncategorised', value: c.net, sub: `${chg}${by.slice(0, 3).map(([k, v]) => `${srcName(k, A)} ${money(v, { compact: true })}`).join(' · ')}${by.length > 3 ? ' · …' : ''}`, attrs: { 'data-fc2': c.categoryId || '' } };
+  });
+  if (positive.length > 8 || Math.abs(restNet) >= 1) catCards.push({ label: positive.length > 8 ? `Everything else${sm.refunds ? ' (after refunds)' : ''}` : 'Refunds', value: restNet, sub: positive.length > 8 ? `${positive.length - 8} more categories` : 'money back on earlier spending' });
+  const monthBudgets = Rg.type === 'month' ? S.budgets : [];
   const uncId = S.categories.find(c => c.name === 'Uncategorised')?.id;
   const catCounts = {};
   monthRows.forEach(t => { const k = t.category_id || uncId; catCounts[k] = (catCounts[k] || 0) + 1; });
@@ -530,16 +516,15 @@ async function screenTxns(main) {
   const monthTags = [...new Set(monthRows.flatMap(tagsOf))].sort();
 
   main.innerHTML = header + controls() + `
+    ${catCards.length ? `<div class="card"><div class="card-head"><h2>By category</h2><span class="tiny muted">with what paid for it</span></div>${barList(catCards)}</div>` : ''}
+    ${monthBudgets.length ? `<div class="card"><div class="card-head"><h2>Budgets this month</h2></div>${barList(monthBudgets.map(b => { const spent = b.category_id ? (sm.byCategory.find(c => c.categoryId === b.category_id)?.net ?? 0) : sm.netSpent; return { label: b.category_id ? cat(b.category_id)?.name || '—' : 'Overall', value: spent, pct: Math.min(100, spent / b.monthly_amount * 100), sub: `${money(spent, { compact: true })} of ${money(b.monthly_amount, { compact: true })}` }; }))}</div>` : ''}
     <div class="search" style="margin-top:6px">${icon('search', 18)}<input id="q" type="search" placeholder="Search merchant, note, amount or #tag" value="${esc(f.q)}"></div>
     <div class="chips" style="margin-top:12px">
       <button class="chip ${!f.cat ? 'on' : ''}" data-fc="">All <span class="count">${monthRows.length}</span></button>
       ${monthRows.some(t => t.needs_review) ? `<button class="chip ${f.cat === '__review' ? 'on' : ''}" data-fc="__review">${icon('help-circle', 14)}Needs review <span class="count">${monthRows.filter(t => t.needs_review).length}</span></button>` : ''}
       ${catChips.map(([k, n]) => `<button class="chip ${f.cat === k ? 'on' : ''}" data-fc="${k}">${esc(cat(k)?.name || 'Uncategorised')} <span class="count">${n}</span></button>`).join('')}
     </div>
-    <div class="chips">
-      <button class="chip ${!f.mode ? 'on' : ''}" data-fm="">Any payment</button>
-      ${Object.keys(modeCounts).map(k => `<button class="chip ${f.mode === k ? 'on' : ''}" data-fm="${k}">${icon(modeOf(k).i, 14)}${esc(modeOf(k).l)}</button>`).join('')}
-    </div>
+    ${srcKeys.length > 1 ? `<div class="chips"><button class="chip ${!f.src ? 'on' : ''}" data-fs="">Paid from: any</button>${srcKeys.map(k => `<button class="chip ${f.src === k ? 'on' : ''}" data-fs="${esc(k)}">${esc(srcName(k, A))}</button>`).join('')}</div>` : ''}
     ${monthTags.length ? `<div class="chips">${monthTags.map(t => `<button class="chip ${f.tag === t ? 'on' : ''}" data-ft="${esc(t)}">#${esc(t)}</button>`).join('')}</div>` : ''}
     <div id="tx-list"></div>`;
   wireControls(main, () => screenTxns(main));
@@ -550,12 +535,14 @@ async function screenTxns(main) {
     const list = monthRows
       .filter(t => !f.cat || (f.cat === '__review' ? t.needs_review : (t.category_id || uncId) === f.cat))
       .filter(t => !f.mode || t.payment_mode === f.mode)
+      .filter(t => !f.src || sourceKey(t) === f.src)
       .filter(t => !f.tag || tagsOf(t).includes(f.tag))
       .filter(t => !q || (q.startsWith('#') ? tagsOf(t).some(x => x.startsWith(normTag(q))) : [t.merchant, t.description, t.notes, cat(t.category_id)?.name, String(t.amount), ...tagsOf(t).map(x => '#' + x)].some(x => String(x || '').toLowerCase().includes(q))));
     const byDay = {};
     list.forEach(t => (byDay[t.txn_date] ||= []).push(t));
     const days = Object.keys(byDay).sort().reverse();
-    $('#tx-list').innerHTML = `<div class="summary-strip"><div><span>Spent</span><b>${fmtShort(sum(list.filter(isSpend)))}</b></div><div><span>Money in</span><b class="good">${fmtShort(sum(list.filter(t => t.direction === 'credit')))}</b></div><div><span>Entries</span><b>${list.length}</b></div></div>` +
+    const lsm = summarize(list, C, A, Rg);
+    $('#tx-list').innerHTML = `<div class="summary-strip"><div><span>Spent</span><b>${fmtShort(lsm.netSpent)}</b></div><div><span>Money in</span><b class="good">${fmtShort(lsm.income)}</b></div><div><span>Entries</span><b>${list.length}</b></div></div>` +
       (list.length ? days.map(d => `<div class="day-head"><span>${dLabel(d)}</span><span class="num">${fmt(sum(byDay[d].filter(isSpend)))}</span></div><div class="list">${byDay[d].map(txRow).join('')}</div>`).join('')
         : `<div class="card empty"><span class="tile">${icon('search', 26)}</span><h2>Nothing here</h2><p class="small">No transactions match these filters.</p></div>`);
     wireTxRows($('#tx-list'), rows);
@@ -563,6 +550,8 @@ async function screenTxns(main) {
   $('#q').oninput = e => { f.q = e.target.value; draw(); };
   $$('[data-fc]', main).forEach(b => b.onclick = () => { f.cat = b.dataset.fc; $$('[data-fc]', main).forEach(x => x.classList.toggle('on', x === b)); draw(); });
   $$('[data-ft]', main).forEach(b => b.onclick = () => { f.tag = f.tag === b.dataset.ft ? '' : b.dataset.ft; $$('[data-ft]', main).forEach(x => x.classList.toggle('on', x.dataset.ft === f.tag)); draw(); });
+  $$('[data-fs]', main).forEach(b => b.onclick = () => { f.src = b.dataset.fs; $$('[data-fs]', main).forEach(x => x.classList.toggle('on', x === b)); draw(); });
+  $$('[data-fc2]', main).forEach(b => b.onclick = () => { f.cat = b.dataset.fc2; $$('[data-fc]', main).forEach(x => x.classList.toggle('on', x.dataset.fc === f.cat)); draw(); $('#tx-list').scrollIntoView({ behavior: 'smooth' }); });
   $$('[data-fm]', main).forEach(b => b.onclick = () => { f.mode = b.dataset.fm; $$('[data-fm]', main).forEach(x => x.classList.toggle('on', x === b)); draw(); });
   draw();
 }
@@ -603,11 +592,14 @@ function txnSheet(t, prefill = null) {
     <label class="field"><span>Account</span><select id="acc"><option value="">Not linked</option>${myAccounts.map(a => `<option value="${a.id}" ${a.id === d.account_id ? 'selected' : ''}>${esc(a.name)}${a.owner_id !== me() ? ' (' + esc(memberName(a.owner_id)) + ')' : ''}</option>`).join('')}</select></label>
     <div class="switch-row">${icon('users', 20)}<div class="grow"><b>Share with family</b><small>${owner ? 'Off = only you can see it' : `Added by ${esc(memberName(t.owner_id))} · shared`}</small></div>
       <label class="switch"><input type="checkbox" id="vis" ${d.visibility === 'shared' ? 'checked' : ''} ${owner ? '' : 'disabled'} aria-label="Share with family"><i></i></label></div>
+    ${S.familyMembers?.length ? `<label class="field"><span>For whom <small class="muted">(optional)</small></span><select id="who"><option value="">Everyone / not specific</option>${S.familyMembers.map(m => `<option value="${m.id}" ${m.id === (d.member_id || '') ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select></label>` : ''}
     <label class="field"><span>Notes</span><input id="notes" value="${esc(d.notes || '')}" placeholder="Optional"></label>
     ${tagField()}
     ${t?.needs_review ? `<div class="note" style="margin-top:14px">${icon('help-circle', 18)}<span>${esc(t.review_reason || 'Tesoro wasn\'t sure about this one.')} Saving marks it as reviewed.</span></div>` : ''}
     ${t?.source === 'import' && t.description ? `<p class="tiny muted" style="margin-top:8px">Statement text: ${esc(t.description)}</p>` : ''}
-    <label class="check"><input type="checkbox" id="remember"><span>Always file “<b id="rem-name">${esc(d.merchant || '…')}</b>” under this category on imports</span></label>
+    ${!isNew && !t.split_of && owner && S.hasSplit ? `<button type="button" class="btn sm" id="split" style="margin-top:10px">${icon('category', 15)}${S.splitParents?.has(t.id) ? 'Edit split' : 'Split across categories'}</button>` : ''}
+    <label class="check"><input type="checkbox" id="remember" ${!isNew && t.source === 'import' && !isPerson(t) ? 'checked' : ''}><span>Use this category for future ${t?.direction === 'credit' ? 'money from' : 'payments to'} “<b id="rem-name">${esc(t?.description ? payeeKey(t.description, d.merchant) : (d.merchant || '…'))}</b>”${isPerson(t) ? ' <small class="muted">(a person — tick only if it is always for the same thing)</small>' : ''}</span></label>
+    <label class="check"><input type="checkbox" id="remember-tags"><span>Also add these tags to their future transactions <small class="muted">(leave off for one-off tags like a trip)</small></span></label>
     <div class="sheet-foot">
       ${!isNew && owner ? `<button class="btn danger" id="del" aria-label="Delete">${icon('trash', 18)}</button>` : ''}
       <button class="btn primary" id="save">${isNew ? 'Add expense' : 'Save changes'}</button>
@@ -621,11 +613,17 @@ function txnSheet(t, prefill = null) {
     wireCats(); syncDays();
     const getTags = tagEditor(sheet, tagsOf(d));
     $('[data-say]', sheet)?.addEventListener('click', () => voiceSheet());
-    $$('[data-dir]', sheet).forEach(b => b.onclick = () => { dir = b.dataset.dir; $$('[data-dir]', sheet).forEach(x => x.classList.toggle('on', x === b)); });
+    const locked = !isNew && (t.source === 'import' || S.splitParents?.has(t.id));
+    if (locked) {
+      ['#amt', '#dt'].forEach(q => { const el = $(q, sheet); if (el) { el.readOnly = true; el.title = 'From the statement — fixed so it keeps matching the bank'; } });
+      $$('[data-dir],[data-day]', sheet).forEach(b => { b.disabled = true; });
+      $('#amt', sheet)?.closest('.amount-wrap')?.insertAdjacentHTML('afterend', `<p class="tiny muted" style="text-align:center;margin:-6px 0 10px">${S.splitParents?.has(t.id) ? 'This payment is split — change the parts with “Edit split”.' : 'Amount, date and direction come from the statement, so they stay fixed.'}</p>`);
+    }
+    $$('[data-dir]', sheet).forEach(b => b.onclick = () => { if (locked) return; dir = b.dataset.dir; $$('[data-dir]', sheet).forEach(x => x.classList.toggle('on', x === b)); });
     $$('[data-mode]', sheet).forEach(b => b.onclick = () => { mode = b.dataset.mode; $$('[data-mode]', sheet).forEach(x => x.classList.toggle('on', x === b)); });
     $$('[data-day]', sheet).forEach(b => b.onclick = () => { $('#dt', sheet).value = b.dataset.day; syncDays(); });
     $('#dt', sheet).onchange = syncDays;
-    $('#mer', sheet).oninput = e => { $('#rem-name', sheet).textContent = e.target.value || '…'; };
+    $('#mer', sheet).oninput = e => { if (!t?.description) $('#rem-name', sheet).textContent = e.target.value || '…'; };
     $('#acc', sheet).onchange = e => { const a = acct(e.target.value); if (a?.type === 'credit_card') { mode = 'credit_card'; $$('[data-mode]', sheet).forEach(x => x.classList.toggle('on', x.dataset.mode === mode)); } };
     if (isNew && !prefill) setTimeout(() => $('#amt', sheet).focus(), 60);
     $('#save', sheet).onclick = async () => {
@@ -634,15 +632,17 @@ function txnSheet(t, prefill = null) {
       if (!(amount > 0)) return toast('Enter an amount', true);
       if (!$('#dt', sheet).value) return toast('Pick a date', true);
       const categoryId = selCat || uncId || null;
-      const row = { amount: Math.round(amount * 100) / 100, direction: dir, merchant, txn_date: $('#dt', sheet).value, category_id: categoryId, payment_mode: mode, account_id: $('#acc', sheet).value || null, notes: $('#notes', sheet).value.trim() || null };
+      const row = { amount: locked ? t.amount : Math.round(amount * 100) / 100, direction: locked ? t.direction : dir, merchant, txn_date: locked ? t.txn_date : $('#dt', sheet).value, category_id: categoryId, payment_mode: mode, account_id: $('#acc', sheet).value || null, notes: $('#notes', sheet).value.trim() || null };
       row.tags = getTags();
+      if ($('#who', sheet)) row.member_id = $('#who', sheet).value || null;
       if (owner) row.visibility = $('#vis', sheet).checked ? 'shared' : 'private';
       if (t?.needs_review) { row.needs_review = false; row.review_reason = null; }
       if (isNew) row.description = merchant;
       const ok = await guard(async () => {
         if (isNew) await api.insert('transactions', [{ ...row, household_id: S.householdId, owner_id: me(), source: 'manual' }]);
         else await api.update('transactions', t.id, row);
-        if ($('#remember', sheet).checked && merchant) await saveRule(merchant, categoryId);
+        const key = t?.description ? payeeKey(t.description, merchant) : merchant;
+        if ($('#remember', sheet).checked && key && categoryId && categoryId !== uncId) await saveRule(key, categoryId, { tags: $('#remember-tags', sheet).checked ? (row.tags || []) : [], direction: dir });
         return true;
       }, isNew ? 'Expense added' : 'Saved');
       if (!ok) return;
@@ -650,11 +650,118 @@ function txnSheet(t, prefill = null) {
       store('lastMode', mode);
       invalidate(); closeSheet(); render();
     };
+    $('#split', sheet)?.addEventListener('click', () => splitSheet(t));
     if (!isNew && owner) twoTap($('#del', sheet), 'Tap again', async () => {
-      if (await guard(() => api.remove('transactions', t.id), 'Deleted') !== undefined) { invalidate(); closeSheet(); render(); }
+      if (await guard(async () => { for (const pt of await api.select('transactions', { eq: { split_of: t.id } }).catch(() => [])) await api.remove('transactions', pt.id); return api.remove('transactions', t.id); }, 'Deleted') !== undefined) { invalidate(); closeSheet(); render(); }
     });
   });
 }
+
+// Split one payment (e.g. an Amazon order) into parts. The statement row stays untouched for reconciliation;
+// its parts are what count in spending. Parts must add up to the original amount, to the paisa.
+async function splitSheet(t) {
+  const existing = (await guard(() => api.select('transactions', { eq: { split_of: t.id } }))) || [];
+  const parts = existing.length ? existing.map(p => ({ category_id: p.category_id, amount: p.amount, note: p.merchant })) : [{ category_id: t.category_id, amount: t.amount, note: '' }, { category_id: '', amount: '', note: '' }];
+  const catOpts = sel => `<option value="">Category…</option>${S.categories.filter(c => c.name !== 'Uncategorised').sort((a, b) => a.name.localeCompare(b.name)).map(c => `<option value="${c.id}" ${c.id === sel ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}`;
+  const draw = () => `<p class="small muted" style="margin-top:0">${esc(t.merchant || t.description)} · ${fmt(t.amount)} on ${esc(dLabel(t.txn_date))}</p>
+    <div id="parts">${parts.map((p, i) => `<div class="split-row" data-i="${i}"><select data-k="category_id">${catOpts(p.category_id)}</select><input data-k="amount" type="number" inputmode="decimal" step="0.01" min="0" placeholder="₹" value="${p.amount}"><input data-k="note" placeholder="What (optional)" value="${esc(p.note || '')}"><button type="button" class="btn sm" data-rm="${i}" aria-label="Remove part">${icon('x', 14)}</button></div>`).join('')}</div>
+    <button type="button" class="btn sm" id="addpart">${icon('plus', 14)}Add a part</button>
+    <p class="small" id="remain" style="margin:14px 0 0"></p>
+    <div class="sheet-foot">${existing.length ? '<button class="btn danger" id="unsplit">Undo split</button>' : ''}<button class="btn primary" id="savesplit">Save split</button></div>`;
+  openSheet('Split this payment', draw(), function wire(sheet) {
+    const read = () => $$('.split-row', sheet).forEach(r => { const p = parts[+r.dataset.i]; $$('[data-k]', r).forEach(el => { p[el.dataset.k] = el.dataset.k === 'amount' ? el.value : el.value; }); });
+    const remain = () => { read(); const left = Math.round((t.amount - parts.reduce((a, p) => a + (parseFloat(p.amount) || 0), 0)) * 100) / 100; $('#remain', sheet).innerHTML = left === 0 ? `<span style="color:var(--accent-ink)">${icon('circle-check', 14)} Parts add up to ${fmt(t.amount)}</span>` : `<span style="color:var(--bad)">${left > 0 ? fmt(left) + ' still to assign' : fmt(-left) + ' more than the payment'}</span>`; return left; };
+    const redraw = () => { read(); closeSheet(); openSheet('Split this payment', draw(), wire); };
+    $$('input,select', sheet).forEach(el => el.oninput = remain);
+    remain();
+    $('#addpart', sheet).onclick = () => { read(); parts.push({ category_id: '', amount: '', note: '' }); redraw(); };
+    $$('[data-rm]', sheet).forEach(b => b.onclick = () => { read(); if (parts.length > 2) { parts.splice(+b.dataset.rm, 1); redraw(); } else toast('A split needs at least two parts', true); });
+    $('#unsplit', sheet)?.addEventListener('click', async () => { if (await guard(async () => { for (const p of existing) await api.remove('transactions', p.id); return true; }, 'Split removed')) { S.splitParents?.delete(t.id); invalidate(); closeSheet(); render(); } });
+    $('#savesplit', sheet).onclick = async () => {
+      if (remain() !== 0) return toast('The parts must add up to the payment exactly', true);
+      if (parts.some(p => !p.category_id || !(parseFloat(p.amount) > 0))) return toast('Give every part a category and an amount', true);
+      const ok = await guard(async () => {
+        // new parts first, then the old ones: a failure part-way never leaves the payment without parts
+        await api.insert('transactions', parts.map(p => ({ household_id: t.household_id, owner_id: t.owner_id, account_id: t.account_id, txn_date: t.txn_date, direction: t.direction, payment_mode: t.payment_mode, visibility: t.visibility, amount: Math.round(parseFloat(p.amount) * 100) / 100, category_id: p.category_id, merchant: p.note || t.merchant, description: t.description, source: 'split', split_of: t.id, tags: t.tags || [] })));
+        for (const p of existing) await api.remove('transactions', p.id);
+        aEmit('applier', `Split ${fmt(t.amount)} into ${parts.length} parts`, { level: 'pass', detail: parts.map(p => `${cat(p.category_id)?.name} ${fmt(p.amount)}`).join(' · ') });
+        return true;
+      }, 'Split saved');
+      if (ok) { S.splitParents?.add(t.id); invalidate(); closeSheet(); render(); }
+    };
+  });
+}
+
+
+// ------------------------------------------------------------------ FIRST-RUN SETUP (any household, three short steps)
+function setupSheet() {
+  const st = emptyOnboardingState();
+  st.householdName = S.household?.name || '';
+  st.members = [{ name: S.displayName || '', nicknames: '', relation: 'self' }];
+  st.folderSupported = folderSupported();
+  let step = 0, files = null;
+  const steps = onboardingSteps();
+  const show = () => { closeSheet(); openSheet(steps[step].title, renderOnboarding(step, st), wire); };
+  const wire = sheet => {
+    const sync = () => {
+      $$('[data-ob-field="household-name"]', sheet).forEach(el => { st.householdName = el.value; });
+      $$('[data-ob-member]', sheet).forEach(el => { st.members[+el.dataset.index][el.dataset.obMember] = el.value; });
+      $$('[data-ob-account]', sheet).forEach(el => { st.accounts[+el.dataset.index][el.dataset.obAccount] = el.value; });
+    };
+    $$('input,select', sheet).forEach(el => el.addEventListener('input', sync));
+    const fileIn = $('[data-ob-file]', sheet);
+    if (fileIn) fileIn.onchange = () => { files = [...fileIn.files]; st.fileNames = files.map(f => f.name); show(); };
+    sheet.addEventListener('click', async e => {
+      const b = e.target.closest('[data-ob-action]'); if (!b) return;
+      sync();
+      const act = b.dataset.obAction, i = +b.dataset.index;
+      if (act === 'add-member') { st.members.push({ name: '', nicknames: '', relation: 'child' }); return show(); }
+      if (act === 'remove-member') { st.members.splice(i, 1); return show(); }
+      if (act === 'add-account') { st.accounts.push({ kind: b.dataset.kind || 'bank', institution: '', last4: '' }); return show(); }
+      if (act === 'remove-account') { st.accounts.splice(i, 1); return show(); }
+      if (act === 'connect-folder') { const h = await guard(() => pickFolder()); if (h && h !== true) { st.folderName = h.name; show(); } return; }
+      if (act === 'upload-file') { fileIn?.click(); return; }
+      if (act === 'back') { step = Math.max(0, step - 1); return show(); }
+      if (act === 'next') { st.errors = validateStep(step, st); if (Object.keys(st.errors).length) return show(); step++; return show(); }
+      if (act === 'finish') {
+        const ok = await guard(async () => {
+          const rows = memberRows(st, S.householdId);
+          if (rows.length) await api.insert('family_members', rows);
+          for (const x of st.accounts.filter(x => x.institution || x.last4)) {
+            await api.insert('accounts', [{ household_id: S.householdId, owner_id: me(), name: `${x.institution || (x.kind === 'credit_card' ? 'Card' : 'Bank')}${x.last4 ? ' ··' + x.last4 : ''}`, institution: x.institution || null, type: x.kind === 'credit_card' ? 'credit_card' : 'bank', last4: x.last4 || null }]);
+          }
+          if (st.householdName.trim() && st.householdName.trim() !== S.household?.name) await api.update('households', S.householdId, { name: st.householdName.trim() }).catch(() => {});
+          store('setupDone:' + S.householdId, '1');
+          return true;
+        }, 'All set');
+        if (!ok) return;
+        await guard(loadRef); closeSheet();
+        if (files?.length) { S.importPreload = { name: files[0].name, file: files[0] }; go('import'); } else if (st.folderName) go('statements'); else render();
+      }
+    });
+  };
+  show();
+}
+
+// ------------------------------------------------------------------ FAMILY MEMBERS (Settings)
+function memberSheet(m) {
+  const isNew = !m;
+  openSheet(isNew ? 'Add a family member' : 'Edit family member', `
+    <label class="field"><span>Name</span><input id="fm-name" value="${esc(m?.name || '')}" placeholder="First name"></label>
+    <label class="field"><span>Nicknames <small class="muted">(comma-separated, as written in payment notes)</small></span><input id="fm-nick" value="${esc((m?.nicknames || []).join(', '))}" placeholder="e.g. Ashu"></label>
+    <label class="field"><span>Relation</span><select id="fm-rel">${RELATIONS.map(([v, l]) => `<option value="${v}" ${v === (m?.relation || 'child') ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>
+    <p class="tiny muted">Tesoro uses names and nicknames to file gifts and school fees under the right person. Nothing is guessed: unclear notes become a question.</p>
+    <div class="sheet-foot">${isNew ? '' : '<button class="btn danger" id="fm-del">Remove</button>'}<button class="btn primary" id="fm-save">${isNew ? 'Add' : 'Save'}</button></div>`, sheet => {
+    $('#fm-save', sheet).onclick = async () => {
+      const name = $('#fm-name', sheet).value.trim();
+      if (!name) return toast('Enter a name', true);
+      const row = { name, nicknames: parseNicknames($('#fm-nick', sheet).value), relation: $('#fm-rel', sheet).value };
+      if (await guard(() => isNew ? api.insert('family_members', [{ ...row, household_id: S.householdId }]) : api.update('family_members', m.id, row), isNew ? 'Added' : 'Saved')) { await guard(loadRef); closeSheet(); render(); }
+    };
+    if (!isNew) twoTap($('#fm-del', sheet), 'Tap again to remove', async () => { if (await guard(() => api.remove('family_members', m.id), 'Removed') !== undefined) { await guard(loadRef); closeSheet(); render(); } });
+  });
+}
+
 function voiceSheet() {
   const can = speechSupported();
   const examples = ['Cash, paid 500 to Ramesh for vegetables yesterday', 'GPay 1200 to Dr Mehta for medicines on 20 December', 'Spent 2,450 on petrol with credit card', 'Received 15000 from Anil today'];
@@ -673,7 +780,7 @@ function voiceSheet() {
     const setText = v => { text = v.trim(); $('#said', sheet).textContent = text ? `“${text}”` : ''; $('#go-fill', sheet).disabled = !text; };
     const finish = () => {
       if (!text) return;
-      const r = parseSpoken(text, { categories: S.categories, rules: S.rules, defaultMode: store('lastMode') || 'cash' });
+      const r = parseSpoken(text, { categories: S.categories, rules: S.rules, members: S.familyMembers, defaultMode: store('lastMode') || 'cash' });
       if (!r.amount) return toast("I couldn't find an amount — try again or type it", true);
       closeSheet(); haptic();
       txnSheet(null, { ...r, heard: text, amount: r.amount });
@@ -697,25 +804,49 @@ function voiceSheet() {
   });
 }
 
-async function saveRule(text, categoryId) {
-  const match = text.toLowerCase().trim();
-  await api.upsert('category_rules', [{ household_id: S.householdId, match_text: match, category_id: categoryId }], 'household_id,match_text');
+// A payment to an individual (UPI / IMPS / NEFT to a person's name or phone) — learning is asked, not automatic.
+function isPerson(t) {
+  if (!t?.description) return false;
+  const p = parseNarration(t.description);
+  if (!['UPI', 'IMPS', 'NEFT', 'TRANSFER'].includes(p.channel)) return false;
+  const h = (p.handle || '').toLowerCase();
+  return /^\d{10}@|^[a-z]+[.\-_]?[a-z]*\d*@(ok(axis|sbi|hdfcbank|icici)|ybl|ibl|axl|apl|paytm|upi)$/.test(h) || (!h && /^[a-z]+( [a-z]+){1,3}$/i.test(p.payee || ''));
+}
+// Learns from your answer: future transactions from the same payee get this category (and tags), and rows from
+// that payee still waiting for review are filed the same way. Rows you already confirmed are never changed.
+async function saveRule(key, categoryId, { tags = [], direction = null, quiet = false } = {}) {
+  const match = String(key || '').toLowerCase().trim();
+  if (match.length < 3 || !categoryId) return 0;
+  const fin = aStart('applier', `Learning: “${match}” → ${cat(categoryId)?.name}${tags.length ? ' · #' + tags.join(' #') : ''}`);
+  const rule = { household_id: S.householdId, match_text: match, category_id: categoryId, tags, direction };
+  await api.upsert('category_rules', [rule], 'household_id,match_text,direction');
   S.rules = await api.select('category_rules', { eq: { household_id: S.householdId } });
+  const saved = S.rules.find(r => r.match_text === match && (r.direction ?? null) === (direction ?? null)) || rule;
   const unc = S.categories.find(c => c.name === 'Uncategorised')?.id;
-  const rows = (S.txCache?.rows || []).filter(r => r.owner_id === me() && (r.category_id === unc || !r.category_id) && (r.merchant || r.description || '').toLowerCase().includes(match));
-  for (const r of rows.slice(0, 200)) await api.update('transactions', r.id, { category_id: categoryId });
-  if (rows.length) toast(`Rule saved · ${rows.length} similar updated`);
+  const all = await api.select('transactions', { eq: { owner_id: me() } });
+  const waiting = all.filter(t => (t.needs_review || !t.category_id || t.category_id === unc) && (!direction || t.direction === direction));
+  let n = 0;
+  for (const t of waiting) {
+    const r = categorize(t.description || t.merchant || '', { rules: [saved], categories: S.categories, members: S.familyMembers, direction: t.direction, amount: t.amount });
+    if (r.via !== 'rule') continue;
+    await api.update('transactions', t.id, { category_id: categoryId, needs_review: false, review_reason: null, tags: [...new Set([...(t.tags || []), ...tags])] });
+    n++;
+  }
+  fin(`Rule saved · ${n} waiting transaction${n === 1 ? '' : 's'} from this payee filed the same way`);
+  if (n && !quiet) toast(`Remembered · ${n} similar updated`);
+  return n;
 }
 
 // ------------------------------------------------------------------ SEARCH (expenses, income, investments — all dates)
 async function screenSearch(main) {
   const st = S.search ||= { q: '', type: 'all', tag: '' };
   main.innerHTML = head('Search', 'Expenses, income & investments') + skeleton();
-  const [txns, holdings] = await Promise.all([
+  let [txns, holdings] = await Promise.all([
     guard(() => api.select('transactions', { order: ['txn_date', false] })),
     guard(() => api.select('holdings', { eq: { household_id: S.householdId } })),
   ]);
   if (!txns || txns === true || !holdings || holdings === true) return;
+  txns = countable(txns);
   S.holdings = holdings;
   const allTags = [...new Set([...txns.flatMap(tagsOf), ...holdings.flatMap(tagsOf)])].sort();
   S.allTags = allTags;
@@ -732,7 +863,7 @@ async function screenSearch(main) {
     const tx = (q || st.tag || st.type !== 'all') ? txns.filter(t => tOk(t) && hit([t.merchant, t.description, t.notes, cat(t.category_id)?.name, cat(t.category_id)?.group_name, acct(t.account_id)?.name, String(t.amount), t.txn_date], tagsOf(t))) : [];
     const hs = (st.type === 'all' || st.type === 'invest') && (q || st.tag) ? holdings.filter(h => hit([h.name, h.platform, h.holder_label, h.notes, h.identifier, assetOf(h.asset_type).l, String(h.current_value ?? '')], tagsOf(h))) : [];
     const box = $('#sres', main);
-    if (!q && !st.tag && st.type === 'all') { box.innerHTML = `<div class="card empty"><span class="tile">${icon('search', 26)}</span><h2>Search everything</h2><p class="small">Try “swiggy”, “mishka”, “25000”, “#goa2026” or a category like “subscriptions”.</p></div>`; return; }
+    if (!q && !st.tag && st.type === 'all') { box.innerHTML = `<div class="card empty"><span class="tile">${icon('search', 26)}</span><h2>Search everything</h2><p class="small">Try “swiggy”, “school fees”, “25000”, “#goa2026” or a category like “subscriptions”.</p></div>`; return; }
     const out = sum(tx.filter(t => t.direction === 'debit')), inn = sum(tx.filter(t => t.direction === 'credit'));
     const editable = tx.filter(t => t.owner_id === me() || t.visibility === 'shared');
     box.innerHTML = `
@@ -764,55 +895,103 @@ async function screenSearch(main) {
 }
 
 // ------------------------------------------------------------------ CHECKS & ALERTS (the reconciler's report + questions)
+// What each kind of question means, what we need from you, and the answers you can give.
+// An answer with `keep: true` leaves the item open (e.g. "I'll upload it") until the data arrives.
+const QUESTION_KINDS = {
+  gap: { label: 'Missing statement', ask: 'Can you add the statement for the missing period?', options: [
+    { v: 'upload', l: "I'll put it in the TESORO folder", keep: true }, { v: 'no-activity', l: 'No transactions happened in that period' }, { v: 'not-available', l: "I can't get this statement" }] },
+  transfer: { label: 'Transfer check', ask: 'Where did this money go?', options: [
+    { v: 'not-loaded', l: "To my own account — its statement isn't loaded yet", keep: true }, { v: 'outside', l: 'To an account of mine or my family that is not in Tesoro' }, { v: 'not-mine', l: "To someone else — it isn't a transfer", cat: true }] },
+  'transfer-label': { label: 'Transfer check', ask: 'Is this money you moved between your own accounts?', options: [
+    { v: 'self', l: 'Yes — mark both sides as Self transfer' }, { v: 'income', l: "No — it's real income, leave it" }] },
+  cardbill: { label: 'Card payment check', ask: 'Which card was this, or where was it paid from?', options: [
+    { v: 'not-loaded', l: "A card whose statement isn't loaded yet", keep: true }, { v: 'outside', l: 'Paid from an account not in Tesoro' }, { v: 'not-card', l: "It wasn't a card bill", cat: true }] },
+  duplicate: { label: 'Possible duplicate', ask: 'Is this the same payment twice?', options: [
+    { v: 'same', l: 'Same payment — remove the one I typed' }, { v: 'different', l: 'Different payments — keep both' }] },
+  review: { label: 'Categories', ask: 'Tell Tesoro what these payments were for. You answer once per payee; it remembers.', options: [], link: 'review' },
+  ssy: { label: 'SSY check', ask: 'What would you like to do about this?', options: [
+    { v: 'upload', l: "I'll add the statement to the TESORO folder", keep: true }, { v: 'checking', l: "I'll check with the bank", keep: true }, { v: 'correct', l: "I've checked — the bank's figure is right" }, { v: 'no-statement', l: "I don't have that statement" }] },
+  import: { label: 'Statement not imported', ask: 'What would you like to do with this file?', options: [
+    { v: 'fresh', l: "I'll download a fresh copy into the folder", keep: true }, { v: 'ignore', l: 'Ignore this file' }] },
+  premium: { label: 'Premium due', ask: 'Has this premium been paid?', options: [{ v: 'paid', l: 'Yes, paid' }, { v: 'not-yet', l: 'Not yet — remind me', keep: true }] },
+  coverage: { label: 'Missing statement', ask: 'Can you add this statement?', options: [
+    { v: 'upload', l: "I'll put it in the TESORO folder", keep: true }, { v: 'no-activity', l: 'No statement exists (no activity)' }, { v: 'not-available', l: "I can't get this statement" }] },
+};
+const qId = n => 'Q-' + String(n.id).replace(/[^a-z0-9]/gi, '').slice(0, 4).toUpperCase();
+const qKind = n => QUESTION_KINDS[n.kind] || { label: n.severity === 'fail' ? 'Problem found' : 'For your information', ask: 'Anything to add?', options: [{ v: 'noted', l: 'Understood' }] };
+
+/** Applies an answer: the data change it implies (if any), then records the answer on the question. */
+async function applyAnswer(n, choice, note, categoryId) {
+  const k = qKind(n), opt = k.options.find(o => o.v === choice) || { v: choice, l: choice };
+  const fin = aStart('applier', `Answer: ${opt.l}`);
+  if (n.kind === 'duplicate' && choice === 'same') {
+    const t = (await api.select('transactions', { eq: { id: n.ref.manual } }))[0];
+    if (t) { store('removed:' + n.id, JSON.stringify(t)); await api.remove('transactions', t.id); }
+  }
+  if (n.kind === 'duplicate' && choice === 'different') { const t = (await api.select('transactions', { eq: { id: n.ref.manual } }))[0]; if (t) await api.update('transactions', t.id, { notes: `${t.notes || ''} [not-duplicate]`.trim() }); }
+  if (n.kind === 'transfer-label' && choice === 'self') { const selfId = S.categories.find(c => c.name === 'Self transfer')?.id; for (const id of n.ref.ids) await api.update('transactions', id, { category_id: selfId, needs_review: false, review_reason: null }); }
+  if (opt.cat && categoryId && n.ref?.txn) await api.update('transactions', n.ref.txn, { category_id: categoryId, needs_review: false, review_reason: null });
+  const label = opt.cat && categoryId ? `${opt.l} → ${cat(categoryId)?.name}` : opt.l;
+  await api.update('notifications', n.id, { answer_choice: choice, answer: [label, note].filter(Boolean).join(' — '), answered_at: new Date().toISOString(), ...(opt.keep ? {} : { status: 'resolved', resolved_at: new Date().toISOString() }) });
+  fin(opt.keep ? `Noted: ${label} · kept open until the data arrives` : `Applied: ${label}`);
+}
+
 async function screenAlerts(main) {
-  main.innerHTML = head('Checks & alerts', 'Reconciliation') + skeleton();
+  main.innerHTML = head('Inbox', 'Questions for you') + skeleton();
   if (!S.recon) await guard(runReconciliation);
   const notes = (await guard(() => api.select('notifications', { eq: { owner_id: me() }, order: ['created_at', false] }))) || [];
   const open = notes.filter(n => n.status === 'open');
   const order = { fail: 0, question: 1, warn: 2, info: 3 };
-  open.sort((a, b) => order[a.severity] - order[b.severity]);
-  const r = S.recon || { accounts: [], transfers: {} };
-  const sevTile = sv => sv === 'fail' ? tile('x', '--c-rose', 'sm') : sv === 'question' ? tile('help-circle', '--c-violet', 'sm') : sv === 'warn' ? tile('alert-triangle', '--c-amber', 'sm') : tile('bell', '--c-sky', 'sm');
-  const actions = n => {
-    if (n.kind === 'duplicate') return `<button class="btn sm danger" data-act="dup-del" data-id="${n.id}">Same — remove manual</button><button class="btn sm" data-act="dup-keep" data-id="${n.id}">Different payments</button>`;
-    if (n.kind === 'transfer-label') return `<button class="btn sm primary" data-act="relabel" data-id="${n.id}">Mark as Self transfer</button><button class="btn sm" data-act="resolve" data-id="${n.id}">Leave as is</button>`;
-    if (n.kind === 'review') return `<button class="btn sm primary" data-act="go-review">Open Review</button>`;
-    if (n.kind === 'ssy' || n.kind === 'premium') return `<button class="btn sm" data-act="go-invest">Open Investments</button><button class="btn sm" data-act="resolve" data-id="${n.id}">Done</button>`;
-    return `<button class="btn sm" data-act="resolve" data-id="${n.id}">${n.severity === 'question' ? 'Answered / not needed' : 'Done'}</button>`;
-  };
-  main.innerHTML = head('Checks & alerts', r.at ? `Last full check ${new Date(r.at).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}` : 'Reconciliation') + `
-    <div class="card hero"><div class="label">${icon('shield-check', 15)}Reconciliation</div>
-      <div class="big" style="font-size:1.9rem">${open.filter(n => n.severity === 'fail').length ? 'Needs attention' : open.length ? `${open.length} open item${open.length > 1 ? 's' : ''}` : 'All reconciled'}</div>
-      <div class="hero-stats"><div><span>Transfers paired</span><b>${r.transfers?.matched ?? 0}</b></div><div><span>Unpaired</span><b>${r.transfers?.unmatched ?? 0}</b></div><div><span>Questions</span><b>${open.filter(n => n.severity === 'question').length}</b></div></div>
+  open.sort((a, b) => (!!a.answer_choice - !!b.answer_choice) || order[a.severity] - order[b.severity]);
+  const waiting = open.filter(n => !n.answer_choice), pending = open.filter(n => n.answer_choice);
+  const answered = notes.filter(n => n.status === 'resolved' && n.answer).slice(0, 20);
+  const sevColor = { fail: '--c-rose', question: '--c-violet', warn: '--c-amber', info: '--c-sky' };
+  const catOptions = () => `<option value="">Choose what it was…</option>${S.categories.filter(c => c.name !== 'Uncategorised').sort((a, b) => a.name.localeCompare(b.name)).map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}`;
+  const qCard = n => { const k = qKind(n); return `<div class="qcard" data-q="${n.id}" style="--qc:var(${sevColor[n.severity] || '--c-sky'})">
+      <div class="q-top"><span class="q-kind">${esc(k.label)}</span><span class="q-id" title="Use this number to answer in chat">${qId(n)}</span>${n.severity === 'fail' ? '<span class="q-sev">Needs attention</span>' : ''}</div>
+      <h3>${esc(n.title)}</h3>
+      ${n.body ? `<p class="q-found"><b>What Tesoro found:</b> ${esc(n.body)}</p>` : ''}
+      <p class="q-ask">${esc(k.ask)}</p>
+      ${k.link ? `<button class="btn primary" data-link="${k.link}">${icon('tag', 16)}Answer in Review</button>` : `
+      <div class="q-opts">${k.options.map(o => `<label class="q-opt"><input type="radio" name="q-${n.id}" value="${o.v}" ${o.cat ? 'data-cat' : ''}><span>${esc(o.l)}</span></label>`).join('')}</div>
+      <select class="q-cat hidden">${catOptions()}</select>
+      <textarea class="q-note" rows="2" placeholder="Add a note (optional) — e.g. which account, or why"></textarea>
+      <div class="q-foot"><button class="btn primary" data-send>Send answer</button></div>`}
+    </div>`; };
+  main.innerHTML = head('Inbox', S.recon?.at ? `Checked ${new Date(S.recon.at).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}` : 'Questions and checks', `<button class="btn sm" id="run">${icon('refresh', 16)}Check again</button>`) + `
+    <div class="q-summary">
+      <div><b>${waiting.length}</b><span>waiting for you</span></div>
+      <div><b>${pending.length}</b><span>answered, waiting for data</span></div>
+      <div><b>${answered.length}</b><span>answered</span></div>
     </div>
-    <button class="btn primary block" id="run" style="margin-top:12px">${icon('refresh', 18)}Run all checks now</button>
-    <p class="tiny muted" style="margin:8px 4px 0">Checks every statement, balance, transfer, possible duplicate and SSY interest. It never changes amounts or merges anything on its own — it asks you.</p>
-    <div class="section-title"><h2>Open items</h2></div>
-    ${open.length ? `<div class="list">${open.map(n => `<div class="row" style="cursor:default;align-items:flex-start">${sevTile(n.severity)}<div class="mid"><span class="t1" style="white-space:normal">${esc(n.title)}</span>${n.body ? `<span class="t2" style="white-space:normal;display:block">${esc(n.body)}</span>` : ''}<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">${actions(n)}</div></div></div>`).join('')}</div>`
-      : `<div class="card empty"><span class="tile" style="background:var(--accent-soft);color:var(--accent-ink)">${icon('circle-check', 26)}</span><h2>Nothing open</h2><p class="small">Every check passed and every question is answered.</p></div>`}
-    <div class="section-title"><h2>Statements loaded</h2></div>
-    ${r.accounts.length ? `<div class="list">${r.accounts.map(x => `<div class="row" style="cursor:default">${tile(x.account.type === 'credit_card' ? 'credit-card' : 'building-bank', '--c-teal', 'sm')}<div class="mid"><span class="t1">${esc(x.account.name)}</span><span class="t2" style="white-space:normal">${x.ranges.length ? x.ranges.map(g => `${esc(dLabel(g.from))} ${g.from.slice(0, 4)} – ${esc(dLabel(g.to))} ${g.to.slice(0, 4)}`).join(' · ') : 'No statement loaded yet'}${x.ranges.length > 1 ? ' · gap in between' : ''}</span></div><div class="amt">${x.txns}<small class="muted">entries</small></div></div>`).join('')}</div>` : '<p class="small muted">Add accounts in Settings, then import statements.</p>'}
-    ${notes.filter(n => n.status === 'resolved').length ? `<p class="tiny muted" style="margin:14px 4px">${notes.filter(n => n.status === 'resolved').length} resolved item(s) kept for your records.</p>` : ''}`;
-  $('#run', main).onclick = async e => { e.currentTarget.disabled = true; e.currentTarget.textContent = 'Checking everything…'; await guard(runReconciliation, 'Full check complete'); screenAlerts(main); };
-  const resolve = id => api.update('notifications', id, { status: 'resolved', resolved_at: new Date().toISOString() });
-  $$('[data-act]', main).forEach(b => b.onclick = async () => {
-    const n = notes.find(x => x.id === b.dataset.id);
-    const act = b.dataset.act;
-    if (act === 'go-review') return go('review');
-    if (act === 'go-invest') return go('invest');
-    const fin = aStart('applier', `Applying your answer: ${n?.title || act}`);
-    const ok = await guard(async () => {
-      if (act === 'dup-del') { await api.remove('transactions', n.ref.manual); }
-      if (act === 'dup-keep') { const all = await api.select('transactions', { eq: { id: n.ref.manual } }); const t = all[0]; if (t) await api.update('transactions', t.id, { notes: `${t.notes || ''} [not-duplicate]`.trim() }); }
-      if (act === 'relabel') { const selfId = S.categories.find(c => c.name === 'Self transfer')?.id; for (const id of n.ref.ids) await api.update('transactions', id, { category_id: selfId, needs_review: false, review_reason: null }); }
-      await resolve(n.id);
-      return true;
-    }, act === 'dup-del' ? 'Manual entry removed' : 'Done');
-    fin(ok ? ({ 'dup-del': 'Removed the typed duplicate', 'dup-keep': 'Kept both — will not ask again', relabel: 'Marked as Self transfer on both sides' }[act] || 'Question closed') : 'Could not apply', ok ? 'done' : 'fail');
-    if (ok) { invalidate(); await guard(runReconciliation); screenAlerts(main); }
+    ${waiting.length ? waiting.map(qCard).join('') : `<div class="card empty"><span class="tile" style="background:var(--accent-soft);color:var(--accent-ink)">${icon('circle-check', 26)}</span><h2>Nothing to answer</h2><p class="small">Every check passed, or you've answered everything.</p></div>`}
+    ${pending.length ? `<div class="section-title"><h2>Answered — waiting for data</h2></div><div class="list">${pending.map(n => `<div class="row" style="cursor:default;align-items:flex-start">${tile('clock-hour-4', '--c-sky', 'sm')}<div class="mid"><span class="t1" style="white-space:normal">${esc(n.title)}</span><span class="t2" style="white-space:normal;display:block">Your answer: ${esc(n.answer)}</span></div><button class="btn sm" data-reopen="${n.id}">Change</button></div>`).join('')}</div>` : ''}
+    ${answered.length ? `<div class="section-title"><h2>Recently answered</h2></div><div class="list">${answered.map(n => `<div class="row" style="cursor:default;align-items:flex-start">${tile('circle-check', '--c-mint', 'sm')}<div class="mid"><span class="t1" style="white-space:normal">${esc(n.title)}</span><span class="t2" style="white-space:normal;display:block">Your answer: ${esc(n.answer)}</span></div><button class="btn sm" data-undo="${n.id}">Undo</button></div>`).join('')}</div>` : ''}`;
+  $('#run', main).onclick = async e => { e.currentTarget.disabled = true; await guard(runReconciliation, 'Checked everything again'); screenAlerts(main); };
+  $$('[data-link]', main).forEach(b => b.onclick = () => go(b.dataset.link));
+  // Undo reopens the question (data changes such as a removed duplicate are not reversed here; they are re-asked if still relevant)
+  $$('[data-undo]', main).forEach(b => b.onclick = async () => { if (await guard(async () => {
+    const saved = store('removed:' + b.dataset.undo);   // put back an entry this answer removed
+    if (saved) { const { id, created_at, updated_at, ...row } = JSON.parse(saved); await api.insert('transactions', [row]); store('removed:' + b.dataset.undo, null); invalidate(); }
+    return api.update('notifications', b.dataset.undo, { status: 'open', resolved_at: null, answer_choice: null, answer: null, answered_at: null });
+  }, 'Undone — the question is open again')) screenAlerts(main); });
+  $$('[data-reopen]', main).forEach(b => b.onclick = async () => { if (await guard(() => api.update('notifications', b.dataset.reopen, { answer_choice: null, answer: null, answered_at: null }))) screenAlerts(main); });
+  $$('.qcard', main).forEach(card => {
+    const n = notes.find(x => x.id === card.dataset.q), sel = $('.q-cat', card);
+    $$('input[type=radio]', card).forEach(r => r.onchange = () => { card.classList.add('chosen'); sel?.classList.toggle('hidden', !r.hasAttribute('data-cat')); });
+    const send = $('[data-send]', card);
+    if (!send) return;
+    send.onclick = async () => {
+      const r = $('input[type=radio]:checked', card);
+      if (!r) return toast('Pick one of the answers first', true);
+      const catId = r.hasAttribute('data-cat') ? sel.value : null;
+      if (r.hasAttribute('data-cat') && !catId) return toast('Choose what it was', true);
+      send.disabled = true;
+      const ok = await guard(() => applyAnswer(n, r.value, $('.q-note', card).value.trim(), catId), 'Answer saved');
+      if (ok) { card.classList.add('done'); invalidate(); await guard(runReconciliation); screenAlerts(main); } else send.disabled = false;
+    };
   });
 }
-
 
 // ------------------------------------------------------------------ AGENTS (live view of the engines at work)
 const STAGES = [['found', 'Found'], ['read', 'Read'], ['identify', 'Identify'], ['reader', 'Reader'], ['account', 'Account'], ['parse', 'Parse'], ['prove', 'Prove'], ['save', 'Save']];
@@ -900,6 +1079,32 @@ function screenAgents(main) {
   $('#ag-test', main).onclick = e => busy(e.currentTarget, testRun);
 }
 
+
+// ------------------------------------------------------------------ STATEMENTS (folder, upload, what is loaded)
+async function screenStatements(main) {
+  main.innerHTML = head('Statements', 'Is all our data in?') + skeleton();
+  if (!S.recon) await guard(runReconciliation);
+  const r = S.recon || { accounts: [] };
+  const fmtRange = g => `${dLabel(g.from)} ${g.from.slice(0, 4)} – ${dLabel(g.to)} ${g.to.slice(0, 4)}`;
+  main.innerHTML = head('Statements', 'Is all our data in?', `<button class="btn sm" data-go="agents">${icon('sparkles', 16)}Activity</button>`) + `
+    <div class="cols"><div>
+      <div class="card" id="folder-card"><p class="small muted">Checking your statements folder…</p></div>
+      <div class="card"><div class="card-head"><h2>One-off file</h2></div>
+        <p class="small muted" style="margin:0 0 12px">Not using the folder? Upload a bank or card statement (Excel or CSV) and it goes through the same checks.</p>
+        <button class="btn" data-go="import">${icon('file-upload', 16)}Upload a statement</button></div>
+    </div><div>
+      <div class="card"><div class="card-head"><h2>What is loaded</h2><span class="tiny muted">month-by-month calendar arrives in the next update</span></div>
+        ${r.accounts.length ? `<div class="list">${r.accounts.map(x => `<div class="row" style="cursor:default">${tile(x.account.type === 'credit_card' ? 'credit-card' : 'building-bank', '--c-gray', 'sm')}<div class="mid"><span class="t1">${esc(x.account.name)}</span><span class="t2" style="white-space:normal">${x.ranges.length ? x.ranges.map(fmtRange).join(' · ') : 'No statement loaded yet'}${x.ranges.length > 1 ? ' · <b style="color:var(--bad)">gap in between</b>' : ''}</span></div><div class="amt">${x.txns}<small class="muted"> rows</small></div></div>`).join('')}</div>`
+          : '<p class="small muted">Nothing loaded yet. Connect your folder or upload a statement.</p>'}
+      </div>
+      <div class="card"><div class="card-head"><h2>Statements Tesoro can read</h2></div>
+        <div class="list">${READERS.map(x => `<div class="row" style="cursor:default">${tile(x.verified ? 'circle-check' : 'clock-hour-4', x.verified ? '--c-mint' : '--c-gray', 'sm')}<div class="mid"><span class="t1">${esc(x.institution)} ${esc(kindLabel(x.kind))}${x.formats.length === 1 && x.formats[0] === 'pdf' ? ' (PDF)' : ''}</span><span class="t2">${x.verified ? `Checked on a real statement, ${esc(x.verified.on)}` : 'Waiting for a sample statement'}</span></div></div>`).join('')}</div>
+      </div>
+    </div></div>`;
+  $$('[data-go]', main).forEach(b => b.onclick = () => go(b.dataset.go));
+  if ($('#folder-card', main)) loadFolderCard(main);
+}
+
 // ------------------------------------------------------------------ REVIEW INBOX
 async function screenReview(main) {
   main.innerHTML = head('Review', 'Tesoro needs your help') + skeleton();
@@ -931,7 +1136,7 @@ async function screenReview(main) {
       <p class="tiny muted" style="margin-bottom:10px;word-break:break-all">${esc(g.txns[0].description || '')}</p>
       <select data-cat="${i}">${opts(g)}</select>
       <div style="display:flex;align-items:center;gap:10px;margin-top:12px;flex-wrap:wrap">
-        <label class="check" style="margin:0;flex:1"><input type="checkbox" data-rem="${i}" ${g.txns[0].category_id === uncId ? 'checked' : ''}><span>Remember for this payee</span></label>
+        <label class="check" style="margin:0;flex:1"><input type="checkbox" data-rem="${i}" ${isPerson(g.txns[0]) ? '' : 'checked'}><span>${isPerson(g.txns[0]) ? 'Always use this for this person?' : 'Use this for future payments to this payee'}</span></label>
         <button class="btn sm" data-ok="${i}">Looks right</button><button class="btn sm primary" data-save="${i}">Save</button>
       </div></div>`).join('')}` : `<div class="card empty"><span class="tile" style="background:var(--accent-soft);color:var(--accent-ink)">${icon('circle-check', 28)}</span><h2>All clear</h2><p class="small">Nothing needs your attention.</p></div>`);
   const done = (i, msg) => { const el = $(`[data-g="${i}"]`, main); el.style.opacity = .4; el.style.pointerEvents = 'none'; toast(msg); invalidate(); };
@@ -941,8 +1146,9 @@ async function screenReview(main) {
     const ok = await guard(async () => {
       const fin = aStart('applier', `Applying: ${g.payee || 'payee'} → ${cat(catId)?.name}`);
       for (const t of g.txns) await api.update('transactions', t.id, { category_id: catId, needs_review: false, review_reason: null });
-      const rule = $(`[data-rem="${i}"]`, main).checked && g.payee && g.payee.length >= 3;
-      if (rule) await saveRule(g.payee, catId);
+      const key = payeeKey(g.txns[0].description, g.payee);
+      const rule = $(`[data-rem="${i}"]`, main).checked && key.length >= 3;
+      if (rule) await saveRule(key, catId, { direction: g.dir, quiet: true });
       fin(`${g.txns.length} row(s) filed under ${cat(catId)?.name}${rule ? ' · rule saved for future imports' : ''}`);
       return true;
     });
@@ -1038,7 +1244,7 @@ function screenImport(main) {
       st.vis = $('#vis', main).checked ? 'shared' : 'private';
       const upi = $('#upi', main)?.value;
       st.account = { ...st.account, default_upi_mode: upi || st.account.default_upi_mode };
-      st.built = await guard(() => buildTransactions(st.rows, st.header, m, { account: st.account, rules: S.rules, categories: S.categories, visibility: st.vis, householdId: S.householdId }));
+      st.built = await guard(() => buildTransactions(st.rows, st.header, m, { account: st.account, rules: S.rules, categories: S.categories, members: S.familyMembers, visibility: st.vis, householdId: S.householdId }));
       if (!st.built || st.built === true) return;
       if (!st.built.txns.length) return toast('No transactions found with these columns. Check Date and Amount.', true);
       step3();
@@ -1080,7 +1286,7 @@ function screenImport(main) {
       main.innerHTML = header + `<div class="card empty"><span class="tile" style="background:var(--accent-soft);color:var(--accent-ink)">${icon('circle-check', 28)}</span>
         <h2>${res.n} new transaction${res.n === 1 ? '' : 's'} imported</h2>
         <p class="small">${txns.length - res.n ? `${txns.length - res.n} were already in the app and skipped.` : 'Everything was new.'}</p>
-        <p class="small">${icon('circle-check', 14)} Statement reconciled${st.check.status === 'warn' ? ' with warnings (see Checks & alerts)' : ' — every check passed'}.${S.openAlerts ? ` <a href="#alerts">${S.openAlerts} item${S.openAlerts > 1 ? 's' : ''} need you →</a>` : ''}</p>
+        <p class="small">${icon('circle-check', 14)} Statement reconciled${st.check.status === 'warn' ? ' with warnings (see Inbox)' : ' — every check passed'}.${S.openAlerts ? ` <a href="#alerts">${S.openAlerts} item${S.openAlerts > 1 ? 's' : ''} need you →</a>` : ''}</p>
         ${preload ? `<p class="small">Saved the column settings — next month this statement imports by itself. File moved to <b>Processed</b>.</p>` : ''}
         <div class="sheet-foot" style="position:static;background:none"><button class="btn" id="again">Import another</button><button class="btn primary" id="view">View ${mLabel(lastMonth, true)}</button></div></div>`;
       $('#again', main).onclick = () => screenImport(main);
@@ -1129,6 +1335,9 @@ async function notify(list) {
   const byFp = Object.fromEntries(existing.map(e => [e.fingerprint, e]));
   const fresh = rows.filter(r => !byFp[r.fingerprint]);
   const upd = rows.filter(r => byFp[r.fingerprint] && byFp[r.fingerprint].status === 'open');
+  // a question closed automatically (not answered by you) comes back when its condition is true again
+  const back = rows.filter(r => byFp[r.fingerprint] && byFp[r.fingerprint].status === 'resolved' && !byFp[r.fingerprint].answer_choice && r.kind === 'review');
+  for (const r of back) await api.update('notifications', byFp[r.fingerprint].id, { status: 'open', resolved_at: null, title: r.title, body: r.body, severity: r.severity, ref: r.ref });
   if (fresh.length) await api.insert('notifications', fresh);
   for (const r of upd) await api.update('notifications', byFp[r.fingerprint].id, { title: r.title, body: r.body, severity: r.severity, ref: r.ref });
 }
@@ -1207,7 +1416,7 @@ async function runReconciliation() {
   await notify(found);
   // close reconciler-owned notifications whose condition no longer exists
   const live = new Set(found.map(f => f.fingerprint));
-  const auto = ['gap', 'transfer', 'transfer-label', 'duplicate', 'review', 'ssy', 'premium'];
+  const auto = ['gap', 'transfer', 'transfer-label', 'cardbill', 'duplicate', 'review', 'ssy', 'premium'];
   for (const n of notes.filter(n => n.status === 'open' && auto.includes(n.kind) && !live.has(n.fingerprint))) await api.update('notifications', n.id, { status: 'resolved', resolved_at: new Date().toISOString() });
   report.at = new Date().toISOString();
   { const q = found.filter(f => f.severity === 'question').length, fl = found.filter(f => f.severity === 'fail').length; finish(fl ? `Sweep done · ${fl} failed · ${q} question(s)` : q ? `Sweep done · ${q} question(s) for you` : 'Sweep done · all reconciled', fl ? 'fail' : q ? 'question' : 'done'); }
@@ -1275,7 +1484,7 @@ async function processFile({ file, name, where, res, askBy, after = null, dryRun
     else { res.needsSetup.push({ folder: where.split(' / ')[0], name, file, account, after }); aEmit('loader', 'New column layout — set up once', { level: 'question', file: F, stage: 'parse' }); return; }
   }
   const built = await aStep('loader', 'Turn rows into transactions', async () => {
-    const b = await buildTransactions(rows, h, map, { account, rules: S.rules, categories: S.categories, visibility: map.visibility || 'private', householdId: S.householdId });
+    const b = await buildTransactions(rows, h, map, { account, rules: S.rules, categories: S.categories, members: S.familyMembers, visibility: map.visibility || 'private', householdId: S.householdId });
     const rv = b.txns.filter(t => t.needs_review).length;
     return aRep(b, 'pass', `${b.txns.length} transactions · ${b.txns.length - rv} categorised · ${rv} to ask you`);
   }, { file: F, stage: 'parse' });
@@ -1335,19 +1544,19 @@ const folderTodo = r => r ? r.ask.length + r.needsSetup.length + r.unknown.lengt
 function folderResultSheet(r) {
   const item = (ic, col, t, p, btn = '') => `<div class="row" style="cursor:default">${tile(ic, col, 'sm')}<div class="mid"><span class="t1" style="white-space:normal">${t}</span>${p ? `<span class="t2" style="white-space:normal">${p}</span>` : ''}</div>${btn}</div>`;
   const rows = [];
-  rows.push(r.files ? item('circle-check', '--c-mint', `${r.imported} new transaction${r.imported === 1 ? '' : 's'} from ${r.files} file${r.files === 1 ? '' : 's'}`, `${r.dupes ? `${r.dupes} already in Tesoro were skipped · ` : ''}${r.warned ? `Reconciled with warnings — see Checks & alerts` : 'Every check passed'} · files moved to Processed`)
+  rows.push(r.files ? item('circle-check', '--c-mint', `${r.imported} new transaction${r.imported === 1 ? '' : 's'} from ${r.files} file${r.files === 1 ? '' : 's'}`, `${r.dupes ? `${r.dupes} already in Tesoro were skipped · ` : ''}${r.warned ? `Reconciled with warnings — see Inbox` : 'Every check passed'} · files moved to Processed`)
     : item('circle-check', '--c-gray', (r.ask.length || r.needsSetup.length || r.unknown.length || r.unverified.length || r.pdf.length || r.errors.length) ? 'Nothing imported yet' : 'All caught up — no new statements', ''));
   r.created.forEach(n => rows.push(item('building-bank', '--c-teal', `New account added: ${esc(n)}`, 'Found on the statement. Rename it in Settings → Accounts if you like.')));
   r.ask.forEach((x, i) => rows.push(`<div class="row" style="cursor:default;flex-wrap:wrap">${tile('help-circle', '--c-amber', 'sm')}<div class="mid"><span class="t1" style="white-space:normal">Which account is ${esc(idLabel(x.id))}?</span><span class="t2" style="white-space:normal">${x.files.length} file${x.files.length > 1 ? 's' : ''} · asked once, then automatic</span>
       <select data-ask="${i}" style="margin-top:8px;width:100%"><option value="">Choose…</option>${x.candidates.map(a => `<option value="${a.id}">${esc(a.name)}</option>`).join('')}<option value="new">A new account (${esc(accountNameFor(x.id))})</option></select></div></div>`));
   r.needsSetup.forEach((x, i) => rows.push(item('adjustments-horizontal', '--c-amber', esc(x.name), `First time for this format — check the columns once and it's automatic after that.`, `<button class="btn sm primary" data-setup="${i}">Set up</button>`)));
   r.unverified.forEach(x => rows.push(item('clock-hour-4', '--c-gray', `${esc(x.where)}`, `${esc(x.label)} — this reader isn't verified yet, so the file waits. Send me a masked sample and I'll add it.`)));
-  r.unknown.forEach(x => rows.push(item('help-circle', '--c-gray', esc(x.where), `Neither the file name nor the statement says the ${esc(x.missing.join(', '))}, so it waits. Nothing was guessed. Rename the file to include them, e.g. HDFC_Savings_XXXX7841.xls.`)));
+  r.unknown.forEach(x => rows.push(item('help-circle', '--c-gray', esc(x.where), `Neither the file name nor the statement says the ${esc(x.missing.join(', '))}, so it waits. Nothing was guessed. Rename the file to include them, e.g. HDFC_Savings_XXXX1234.xls.`)));
   r.pdf.forEach(x => rows.push(item('file-text', '--c-gray', esc(x), 'PDF reader comes next. For now, download the CSV/Excel version into the same folder.')));
   r.errors.forEach(x => rows.push(item('alert-triangle', '--c-rose', esc(x), '')));
   openSheet('Statements folder', `<div class="list">${rows.join('')}</div>
     <p class="tiny muted" style="margin-top:12px">${icon('lock', 12)} Files were read on this computer only. Just the transactions were saved to Tesoro.</p>
-    <div class="sheet-foot">${r.ask.length ? '<button class="btn primary" id="askgo">Save & import</button>' : '<button class="btn primary" data-close>Done</button>'}</div>`, sheet => {
+    <div class="sheet-foot">${r.ask.length ? '<button class="btn primary" id="askgo">Save & import</button>' : '<button class="btn primary" data-close>Close</button>'}</div>`, sheet => {
     $$('[data-setup]', sheet).forEach(b => b.onclick = () => { S.importPreload = r.needsSetup[+b.dataset.setup]; closeSheet(); go('import'); });
     const g = $('#askgo', sheet);
     if (g) g.onclick = async () => {
@@ -1384,7 +1593,7 @@ async function loadFolderCard(main) {
   if (!folderSupported()) { box.innerHTML = `<p class="small muted">${icon('info-circle', 14)} Open Tesoro in <b>Chrome or Edge on your laptop</b> to connect your statements folder. (Phones and this preview can't read folders.)</p>`; return; }
   const root = await getHandle();
   if (!root) {
-    box.innerHTML = `<p class="small" style="margin-bottom:12px">Connect your <b>TESORO</b> folder once. Tesoro creates subfolders (HDFC Bank, HDFC Card, Zerodha, CAS, EPF, Investments, Processed) and imports new statements each time you open it on this laptop.</p>
+    box.innerHTML = `<p class="small" style="margin-bottom:12px">Connect the folder where you keep your statements, once. Organise it any way you like — Tesoro works out which account each file belongs to, checks it, and imports new statements each time you open it on this laptop.</p>
       <button class="btn primary block" id="connect">${icon('folder', 18)}Connect TESORO folder</button>
       <p class="tiny muted" style="margin-top:10px">${icon('lock', 12)} Files are read on this computer only — never uploaded. Only the transactions are saved.</p>`;
     $('#connect', box).onclick = async () => { const h = await guard(() => pickFolder()); if (h && h !== true) { toast('Folder connected'); loadFolderCard(main); } };
@@ -1564,15 +1773,17 @@ function screenMore(main) {
       <div class="set-title">Sign-in methods</div>
       <div class="list" id="idents"><div class="row" style="cursor:default"><div class="mid"><span class="t2">Loading…</span></div></div></div>
       <p class="tiny muted" style="margin:8px 6px 0">Link Google or Microsoft so any of them opens this same account.</p>
-      <a class="card agents-link" href="#agents" style="margin:0 0 14px;display:flex;align-items:center;gap:12px;text-decoration:none;color:inherit">${tile('sparkles', '--c-violet', 'sm')}<div class="grow"><b>Agents</b><div class="tiny muted">Watch the loader, reconciler and answer applier work live</div></div>${icon('chevron-right', 18)}</a>
-      <div class="set-title">Statements folder</div>
-      <div class="card" style="margin:0" id="folder-card"><p class="small muted">Checking…</p></div>
+      <div class="set-title">Statements</div>
+      <a class="card agents-link" href="#statements" style="margin:0 0 6px;display:flex;align-items:center;gap:12px;text-decoration:none;color:inherit">${tile('calendar-event', '--c-gray', 'sm')}<div class="grow"><b>Statements folder & uploads</b><div class="tiny muted">Now on the Statements screen</div></div>${icon('chevron-right', 18)}</a>
+      <a class="card agents-link" href="#agents" style="margin:0 0 14px;display:flex;align-items:center;gap:12px;text-decoration:none;color:inherit">${tile('sparkles', '--c-gray', 'sm')}<div class="grow"><b>Agent activity log</b><div class="tiny muted">Every step the loader, checks and answers took</div></div>${icon('chevron-right', 18)}</a>
       <div class="set-title">Appearance</div>
       <div class="seg full">${[['system', 'System'], ['light', 'Light'], ['dark', 'Dark']].map(([v, l]) => `<button data-theme="${v}" class="${theme === v ? 'on' : ''}">${icon(v === 'dark' ? 'moon' : v === 'light' ? 'sun' : 'layout-dashboard', 15)} ${l}</button>`).join('')}</div>
+      ${S.hasFamilyTable ? `<div class="set-title">Family members <button class="btn sm" id="add-fm">${icon('plus', 14)}Add</button></div>
+      <div class="list">${S.familyMembers.length ? S.familyMembers.map(m => `<div class="row" data-fmem="${m.id}">${tile('user', '--c-gray', 'sm')}<div class="mid"><span class="t1">${esc(m.name)}</span><span class="t2">${esc((RELATIONS.find(([v]) => v === m.relation) || [, 'Family'])[1])}${m.nicknames?.length ? ' · also “' + esc(m.nicknames.join('”, “')) + '”' : ''}</span></div>${icon('chevron-right', 16)}</div>`).join('') : '<div class="row" style="cursor:default"><div class="mid"><span class="t2">Add the people in your family so gifts and school fees are filed under the right person.</span></div></div>'}</div>` : ''}
       <div class="set-title">Household</div>
       <div class="set-group"><div class="list" style="border:0;box-shadow:none">${S.members.map(m => `<div class="row" style="cursor:default"><span class="avatar sm">${esc(initials(m.display_name))}</span><div class="mid"><span class="t1">${esc(m.display_name)}${m.user_id === me() ? ' (you)' : ''}</span><span class="t2">${m.role === 'owner' ? 'Owner' : 'Member'}</span></div></div>`).join('')}</div>
         <div style="padding:0 16px 16px"><div class="code-box"><div><div class="tiny muted">Invite code</div><code>${esc(S.household?.invite_code || '')}</code></div><button class="btn sm" id="copy">${icon('copy', 15)}Copy</button></div>
-        <p class="tiny muted" style="margin-top:8px">Your wife creates her own account, taps “Join household” and enters this code.</p></div></div>
+        <p class="tiny muted" style="margin-top:8px">Anyone you add creates their own account, taps “Join household” and enters this code.</p></div></div>
       <div class="set-title">Accounts & cards <button class="btn sm" id="add-acc">${icon('plus', 14)}Add</button></div>
       <div class="list">${mine.map(a => `<div class="row" data-acc="${a.id}">${tile(accIcon(a), a.type === 'credit_card' ? '--c-indigo' : a.type === 'cash' ? '--c-mint' : '--c-teal', 'sm')}<div class="mid"><span class="t1">${esc(a.name)}</span><span class="t2">${esc(a.institution)}${a.last4 ? ' ··' + esc(a.last4) : ''}${a.import_mapping ? ' · import ready' : ''}</span></div>${icon('chevron-right', 18)}</div>`).join('')}</div>
       ${theirs.length ? `<p class="tiny muted" style="margin:8px 6px 0">${esc(memberName(theirs[0].owner_id))}'s: ${theirs.map(a => esc(a.name)).join(', ')}</p>` : ''}
@@ -1583,7 +1794,7 @@ function screenMore(main) {
       <div class="card" style="margin:0">${Object.entries(groups).map(([g, cs]) => `<div class="tiny muted" style="font-weight:700;margin:10px 0 8px">${esc(g)}</div><div class="chips" style="flex-wrap:wrap;margin:0;padding:0">${cs.map(c => `<button class="chip" data-cat="${c.id}">${esc(c.name)}</button>`).join('')}</div>`).join('')}
         <p class="tiny muted" style="margin-top:12px">“Transfers” (card bill payments, SIPs, own-account moves, ATM withdrawals) are left out of spending totals.</p></div>
       <div class="set-title">Auto-category rules</div>
-      ${S.rules.length ? `<div class="list">${S.rules.map(r => `<div class="row" style="cursor:default">${tile('bolt', '--c-amber', 'sm')}<div class="mid"><span class="t1">“${esc(r.match_text)}”</span><span class="t2">→ ${esc(cat(r.category_id)?.name || '—')}</span></div><button class="btn sm danger" data-rule="${r.id}">Remove</button></div>`).join('')}</div>` : '<p class="small muted" style="margin:0 6px">Fix a category and tick “Always file…” to teach the app.</p>'}
+      ${S.rules.length ? `<div class="list">${S.rules.map(r => `<div class="row" style="cursor:default">${tile('bolt', '--c-amber', 'sm')}<div class="mid"><span class="t1">“${esc(r.match_text)}”</span><span class="t2">${r.direction === 'credit' ? 'money in' : r.direction === 'debit' ? 'payments' : 'all'} → ${esc(cat(r.category_id)?.name || '—')}${(r.tags || []).length ? ' · ' + r.tags.map(x => '#' + esc(x)).join(' ') : ''}</span></div><button class="btn sm danger" data-rule="${r.id}">Remove</button></div>`).join('')}</div>` : '<p class="small muted" style="margin:0 6px">Every category or tag you set is remembered for that payee. Rules appear here.</p>'}
       <div class="set-title">Data</div>
       <div class="list"><div class="row" id="export">${tile('download', '--c-sky', 'sm')}<div class="mid"><span class="t1">Export to CSV</span><span class="t2">Last 12 months you can see</span></div>${icon('chevron-right', 18)}</div></div>
       ${isDemo ? `<div class="set-title">Demo tools</div><div class="list">
@@ -1591,13 +1802,15 @@ function screenMore(main) {
         <div class="row" data-sw="wife@demo">${tile('user', '--c-rose', 'sm')}<div class="mid"><span class="t1">View as “Wife”</span><span class="t2">Check what's private vs shared</span></div></div>
         <div class="row" id="reset">${tile('refresh', '--c-gray', 'sm')}<div class="mid"><span class="t1">Reset demo data</span></div></div></div>` : ''}
       <button class="btn danger block" id="out" style="margin-top:22px">${icon('logout', 18)}Sign out</button>
-      <p class="tiny muted" style="text-align:center;margin-top:12px">${APP_NAME} v1.9 · ${isDemo ? 'demo mode' : 'connected'}</p>
+      <p class="tiny muted" style="text-align:center;margin-top:12px">${APP_NAME} v2.1 · ${isDemo ? 'demo mode' : 'connected'}</p>
     </div></div>`;
   loadIdentities(main);
-  loadFolderCard(main);
+  if ($('#folder-card', main)) loadFolderCard(main);
   $$('[data-theme]', main).forEach(b => b.onclick = () => { store('theme', b.dataset.theme === 'system' ? null : b.dataset.theme); applyTheme(); render(); });
   $('#copy', main).onclick = () => navigator.clipboard?.writeText(S.household?.invite_code || '').then(() => toast('Invite code copied'), () => toast('Copy failed — note it down', true));
   $('#add-acc', main).onclick = () => accountSheet(null, () => screenMore(main));
+  $('#add-fm', main)?.addEventListener('click', () => memberSheet(null));
+  $$('[data-fmem]', main).forEach(el => el.onclick = () => memberSheet(S.familyMembers.find(m => m.id === el.dataset.fmem)));
   $$('[data-acc]', main).forEach(el => el.onclick = () => accountSheet(acct(el.dataset.acc), () => screenMore(main)));
   $('#add-bud', main).onclick = () => budgetSheet(null, () => screenMore(main));
   $$('[data-bud]', main).forEach(el => el.onclick = () => budgetSheet(S.budgets.find(b => b.id === el.dataset.bud), () => screenMore(main)));
@@ -1629,7 +1842,7 @@ async function loadIdentities(main) {
 
 function accountSheet(a, done) {
   const isNew = !a;
-  const d = a || { type: 'bank', institution: 'HDFC Bank', default_upi_mode: 'gpay' };
+  const d = a || { type: 'bank', institution: '', default_upi_mode: 'gpay' };
   openSheet(isNew ? 'Add account or card' : 'Edit account', `
     <div class="seg full">${[['bank', 'Bank'], ['credit_card', 'Credit card'], ['wallet', 'Wallet'], ['cash', 'Cash']].map(([v, l]) => `<button type="button" data-type="${v}" class="${d.type === v ? 'on' : ''}">${l}</button>`).join('')}</div>
     <div class="field-label">Bank</div>
@@ -1714,6 +1927,9 @@ function categorySheet(c, done) {
     <div class="sheet-foot">${!isNew ? `<button class="btn danger" id="del" aria-label="Delete">${icon('trash', 18)}</button>` : ''}<button class="btn primary" id="save">Save category</button></div>`, sheet => {
     $('#save', sheet).onclick = async () => {
       const row = { name: $('#name', sheet).value.trim(), group_name: $('#grp', sheet).value.trim() || 'Other', icon: $('#icon', sheet).value.trim() || null, is_transfer: $('#tr', sheet).checked };
+      // kind decides how totals treat it: a transfer is never spending; the Income group is money in
+      const sibling = S.categories.find(x => x.group_name === row.group_name && x.id !== c?.id && x.kind);
+      row.kind = row.is_transfer ? (['investment', 'demat'].includes(c?.kind) ? c.kind : 'transfer') : row.group_name === 'Income' ? 'income' : (c?.kind && !['transfer', 'income'].includes(c.kind) ? c.kind : sibling && sibling.kind !== 'transfer' ? sibling.kind : 'expense');
       if (!row.name) return toast('Enter a name', true);
       const ok = await guard(async () => {
         if (isNew) await api.insert('categories', [{ ...row, household_id: S.householdId, sort_order: 80 }]); else await api.update('categories', c.id, row);
@@ -1730,8 +1946,9 @@ function categorySheet(c, done) {
 
 async function exportCsv() {
   const from = mStart(addM(ymOf(new Date()), -11));
-  const rows = await guard(() => api.select('transactions', { gte: { txn_date: from }, order: ['txn_date', false] }));
+  let rows = await guard(() => api.select('transactions', { gte: { txn_date: from }, order: ['txn_date', false] }));
   if (!rows || rows === true) return;
+  rows = countable(rows);
   const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
   const lines = [['Date', 'Description', 'Category', 'Group', 'Amount', 'Direction', 'Payment mode', 'Account', 'Added by', 'Visibility', 'Notes'].join(',')];
   rows.forEach(t => lines.push([t.txn_date, t.merchant || t.description, cat(t.category_id)?.name, cat(t.category_id)?.group_name, t.amount, t.direction, modeOf(t.payment_mode).l, acct(t.account_id)?.name, memberName(t.owner_id), t.visibility, t.notes].map(q).join(',')));

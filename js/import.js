@@ -165,6 +165,8 @@ export async function buildTransactions(rows, headerIdx, map, opts) {
       category_id: cat.category_id,
       needs_review: !!cat.needs_review,
       review_reason: cat.reason || null,
+      tags: cat.tags?.length ? [...cat.tags] : [],
+      ...(cat.member_id ? { member_id: cat.member_id } : {}),   // only sent once the household has family members (v2.1)
       payment_mode: cat.payment_mode || inferMode(description, account),
       visibility: opts.visibility || 'private',
       source: 'import',

@@ -68,8 +68,9 @@ class SupabaseBackend {
     const page = 1000;
     let from = 0, out = [];
     for (;;) {
-      let r = this.sb.from(table).select('*');
+      let r = this.sb.from(table).select(q.select || '*');
       for (const [k, v] of Object.entries(q.eq || {})) r = r.eq(k, v);
+      if (q.notNull) r = r.not(q.notNull, 'is', null);
       for (const [k, v] of Object.entries(q.gte || {})) r = r.gte(k, v);
       for (const [k, v] of Object.entries(q.lte || {})) r = r.lte(k, v);
       if (q.order) r = r.order(q.order[0], { ascending: !!q.order[1] });
@@ -115,7 +116,7 @@ class SupabaseBackend {
 }
 
 // ---------------------------------------------------------------- demo backend
-const KEY = 'ft_demo_v1';
+const KEY = 'ft_demo_v3';   // v2: generic categories + family members (older demo data is reseeded)
 const uid = () => crypto.randomUUID();
 
 class DemoBackend {
@@ -170,6 +171,7 @@ class DemoBackend {
   async select(table, q = {}) {
     let rows = this.tbl(table).filter(r => this.canRead(table, r));
     for (const [k, v] of Object.entries(q.eq || {})) rows = rows.filter(r => r[k] === v);
+    if (q.notNull) rows = rows.filter(r => r[q.notNull] != null);
     for (const [k, v] of Object.entries(q.gte || {})) rows = rows.filter(r => r[k] >= v);
     for (const [k, v] of Object.entries(q.lte || {})) rows = rows.filter(r => r[k] <= v);
     if (q.order) { const [c, asc] = q.order; rows = [...rows].sort((a, b) => (a[c] > b[c] ? 1 : a[c] < b[c] ? -1 : 0) * (asc ? 1 : -1)); }
@@ -201,7 +203,7 @@ class DemoBackend {
     const keys = onConflict.split(',');
     const out = [];
     for (const r of (Array.isArray(rows) ? rows : [rows])) {
-      const i = this.tbl(table).findIndex(x => keys.every(k => x[k] === r[k]));
+      const i = this.tbl(table).findIndex(x => keys.every(k => (x[k] ?? null) === (r[k] ?? null)));
       if (i >= 0) { Object.assign(this.tbl(table)[i], r); out.push(this.tbl(table)[i]); }
       else { const n = this.defaults(table, r); this.tbl(table).push(n); out.push(n); }
     }
@@ -268,6 +270,10 @@ function seedDemo(db) {
   ];
   t.categories = DEFAULT_CATEGORIES.map(c => ({ id: uid(), household_id: hid, ...c }));
   const cat = n => t.categories.find(c => c.name === n).id;
+  // made-up family: who the gifts, school fees and SSY accounts belong to
+  const fm = (name, nicknames, relation) => ({ id: uid(), household_id: hid, name, nicknames, relation, created_at: new Date().toISOString() });
+  t.family_members = [fm('Me', [], 'self'), fm('Partner', [], 'spouse'), fm('Asha', ['Ashu'], 'child'), fm('Rohan', ['Ronu'], 'child')];
+  const M = n => t.family_members.find(x => x.name === n).id;
   const acc = (owner, name, institution, type) => ({ id: uid(), household_id: hid, owner_id: owner, name, institution, type, is_active: true, default_upi_mode: type === 'bank' ? 'gpay' : null });
   t.accounts = [
     acc(me.id, 'Cash', 'Cash', 'cash'), acc(me.id, 'HDFC Savings', 'HDFC Bank', 'bank'), acc(me.id, 'ICICI Savings', 'ICICI Bank', 'bank'),
@@ -280,15 +286,17 @@ function seedDemo(db) {
   const pick = a => a[Math.floor(rnd() * a.length)];
   const today = new Date();
   const tx = [];
-  const add = (owner, d, amount, category, mode, account, merchant, vis = 'private') => tx.push({
+  const add = (owner, d, amount, category, mode, account, merchant, vis = 'private', extra = {}) => tx.push({
     id: uid(), household_id: hid, owner_id: owner, account_id: account, txn_date: d, amount: Math.round(amount), direction: 'debit',
-    description: merchant, merchant, category_id: cat(category), payment_mode: mode, visibility: vis, source: 'manual', created_at: d, updated_at: d,
+    description: merchant, merchant, category_id: cat(category), payment_mode: mode, visibility: vis, source: 'manual', created_at: d, updated_at: d, member_id: null, ...extra,
   });
   for (let mOff = 5; mOff >= 0; mOff--) {
     const base = new Date(today.getFullYear(), today.getMonth() - mOff, 1);
     const y = base.getFullYear(), m = base.getMonth();
     const lastDay = mOff === 0 ? today.getDate() : new Date(y, m + 1, 0).getDate();
     const day = dd => `${y}-${String(m + 1).padStart(2, '0')}-${String(Math.min(dd, lastDay)).padStart(2, '0')}`;
+    add(me.id, day(1), 240000, 'Salary', 'netbanking', A(me.id, 'HDFC Savings'), 'Salary – Example Pvt Ltd', 'private', { direction: 'credit' });
+    add(wife.id, day(1), 95000, 'Salary', 'netbanking', null, 'Salary', 'private', { direction: 'credit' });
     add(me.id, day(1), 12500, 'Building & society', 'netbanking', A(me.id, 'HDFC Savings'), 'Society Maintenance', 'shared');
     add(me.id, day(3), 649, 'Subscriptions', 'credit_card', A(me.id, 'HDFC Credit Card'), 'Netflix', 'shared');
     add(me.id, day(5), 999, 'Mobile & internet', 'auto_debit', A(me.id, 'HDFC Savings'), 'Airtel Broadband', 'shared');
@@ -302,10 +310,11 @@ function seedDemo(db) {
     for (let k = 0; k < 4; k++) add(pick([me.id, wife.id]), day(1 + Math.floor(rnd() * 28)), 150 + rnd() * 400, 'Fuel & local transport', pick(['cash', 'gpay']), null, pick(['Uber', 'Auto', 'Rapido']));
     add(wife.id, day(15 + Math.floor(rnd() * 10)), 1500 + rnd() * 4000, 'Clothes & accessories', 'credit_card', null, pick(['Myntra', 'Amazon', 'Westside']), 'private');
     add(wife.id, day(18), 600 + rnd() * 1500, 'Health & medical', 'other_upi', A(wife.id, 'ICICI Savings'), 'Apollo Pharmacy', 'shared');
-    if (m % 3 === 0) add(me.id, day(20), 42000, 'School fees – Mishka', 'netbanking', A(me.id, 'HDFC Savings'), 'School fees Q', 'shared');
+    if (m % 3 === 0) add(me.id, day(20), 42000, 'School fees', 'netbanking', A(me.id, 'HDFC Savings'), 'School fees Q – Asha', 'shared', { member_id: M('Asha') });
+    if (m % 3 === 1) add(me.id, day(20), 38000, 'School fees', 'netbanking', A(me.id, 'HDFC Savings'), 'School fees Q – Rohan', 'shared', { member_id: M('Rohan') });
+    if (mOff === 2) add(me.id, day(14), 2100, 'Gifts received', 'other_upi', A(me.id, 'HDFC Savings'), 'Birthday gift for Rohan', 'shared', { direction: 'credit', member_id: M('Rohan'), description: 'UPI-SOMEONE KIND-KIND@OKAXIS-UTIB0000001-600000000009-RONU BDAY' });
     add(me.id, day(10), 25000, 'Mutual fund SIP', 'auto_debit', A(me.id, 'HDFC Savings'), 'Indian Clearing Corp');
-    add(me.id, day(1), 12500, 'Sukanya Samriddhi', 'auto_debit', A(me.id, 'HDFC Savings'), 'SSY – Mishka');
-    add(me.id, day(5), 12500, 'Sukanya Samriddhi', 'auto_debit', A(me.id, 'HDFC Savings'), 'SSY – Siona');
+    add(me.id, day(1), 12500, 'Sukanya Samriddhi', 'auto_debit', A(me.id, 'HDFC Savings'), 'SSY – Asha', 'private', { member_id: M('Asha') });
     add(me.id, day(8), 40000 + Math.round(rnd() * 60000), 'Demat – Zerodha', 'gpay', A(me.id, 'HDFC Savings'), 'Zerodha Broking');
     add(me.id, day(15), 15000, 'Self transfer', 'netbanking', A(me.id, 'HDFC Savings'), 'To HDFC Current');
     add(me.id, day(25), 250 + rnd() * 600, pick(['Entertainment', 'Personal care', 'Classes & activities', 'Uncategorised']), 'cash', A(me.id, 'Cash'), pick(['BookMyShow', 'Salon', 'Toys', 'Unknown POS 4411']));
@@ -330,8 +339,7 @@ function seedDemo(db) {
     h('Me', 'mutual_fund', 'Zerodha', 'Parag Parikh Flexi Cap – Direct (SIP)', 240000, 301500),
     h('Me', 'mutual_fund', 'AMC direct', 'HSBC Midcap – Direct', 120000, 149900),
     h('Me', 'epf', 'EPFO', 'EPF', 820000, 905000),
-    h('Daughter 1', 'ssy', 'Bank', 'Sukanya Samriddhi – Daughter 1', 150000, 172000),
-    h('Daughter 2', 'ssy', 'Bank', 'Sukanya Samriddhi – Daughter 2', 50000, 53600),
+    h('Asha', 'ssy', 'Bank', 'Sukanya Samriddhi – Asha', 150000, 172000, { member_id: M('Asha') }),
     h('Wife', 'fd', 'SBI', 'SBI FD 7.1%', 200000, 214000, { maturity_date: `${today.getFullYear() + 1}-06-30` }),
     h('Me', 'gold', 'Physical', 'Gold jewellery (approx.)', 300000, 420000),
     h('Me', 'cash', 'HDFC Bank', 'HDFC Savings balance', null, 185000),

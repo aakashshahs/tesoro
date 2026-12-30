@@ -41,6 +41,18 @@ returns boolean language sql stable security definer set search_path = public as
   );
 $$;
 
+-- Family members (children, spouse, parents …) — who gifts, school fees and investments belong to.
+-- Not app users: a child has no login. Nicknames are the short names people type in payment notes.
+create table family_members (
+  id           uuid primary key default gen_random_uuid(),
+  household_id uuid not null references households(id) on delete cascade,
+  name         text not null,
+  nicknames    text[] not null default '{}',
+  relation     text,                      -- self | spouse | child | parent | other
+  created_at   timestamptz default now(),
+  unique (household_id, name)
+);
+
 -- ---------- Reference data ----------
 create table categories (
   id           uuid primary key default gen_random_uuid(),
@@ -95,12 +107,14 @@ create table transactions (
   category_id     uuid references categories(id) on delete set null,
   payment_mode    payment_mode not null,
   visibility      txn_visibility not null default 'private',
-  source          text not null default 'manual' check (source in ('manual', 'import')),
+  source          text not null default 'manual' check (source in ('manual', 'import', 'split')),
+  split_of        uuid references transactions(id) on delete cascade,  -- a part of a split statement row
   import_batch_id uuid references import_batches(id) on delete cascade,
   dedupe_hash     text,                    -- date|amount|narration hash; blocks re-imports
   needs_review    boolean not null default false,  -- Tesoro wasn't sure; shows in the Review inbox
   review_reason   text,
-  tags            text[] not null default '{}',     -- free-form labels, e.g. {goa2026,mishka}
+  tags            text[] not null default '{}',     -- free-form labels, e.g. {goa2026,birthday}
+  member_id       uuid references family_members(id) on delete set null,  -- whose gift / school fees
   notes           text,
   created_at      timestamptz not null default now(),
   updated_at      timestamptz not null default now(),
@@ -109,6 +123,8 @@ create table transactions (
 create index on transactions (household_id, txn_date desc);
 create index on transactions (owner_id, txn_date desc);
 create index on transactions using gin (tags);
+create index on transactions (member_id) where member_id is not null;
+create index transactions_split_of_idx on transactions (split_of) where split_of is not null;
 
 -- Auto-categorisation rules ("narration contains SWIGGY → Dining"),
 -- created automatically when a user re-categorises an imported row
@@ -138,6 +154,7 @@ create table holdings (
   household_id    uuid not null references households(id) on delete cascade,
   created_by      uuid not null default auth.uid() references auth.users(id),
   holder_label    text not null,           -- "Me", "Wife", "Daughter 1"…
+  member_id       uuid references family_members(id) on delete set null,  -- family member who holds it
   asset_type      asset_type not null,
   platform        text,                    -- Zerodha, HDFC Sec, ICICI Direct, Religare, HSBC MF (direct)…
   name            text not null,           -- scrip / scheme / "SSY – Daughter 1"
@@ -188,8 +205,7 @@ language sql security definer set search_path = public as $$
     (hid, 'Household supplies', 'Household', 'expense', false, 15),
     (hid, 'Groceries & food supplies', 'Food', 'expense', false, 20),
     (hid, 'Dining out & delivery', 'Food', 'expense', false, 21),
-    (hid, 'School fees – Mishka', 'Education', 'expense', false, 30),
-    (hid, 'School fees – Siona', 'Education', 'expense', false, 31),
+    (hid, 'School fees', 'Education', 'expense', false, 30),
     (hid, 'Classes & activities', 'Education', 'expense', false, 32),
     (hid, 'Books & supplies', 'Education', 'expense', false, 33),
     (hid, 'Clothes & accessories', 'Lifestyle', 'expense', false, 40),
@@ -212,8 +228,7 @@ language sql security definer set search_path = public as $$
     (hid, 'Dividends', 'Income', 'income', false, 102),
     (hid, 'Interest', 'Income', 'income', false, 103),
     (hid, 'Refunds & cashback', 'Income', 'income', false, 104),
-    (hid, 'Gifts – Mishka', 'Income', 'income', false, 105),
-    (hid, 'Gifts – Siona', 'Income', 'income', false, 106),
+    (hid, 'Gifts received', 'Income', 'income', false, 105),
     (hid, 'Other income', 'Income', 'income', false, 107),
     (hid, 'Sukanya Samriddhi', 'Investments', 'investment', true, 110),
     (hid, 'Mutual fund SIP', 'Investments', 'investment', true, 111),
@@ -271,12 +286,14 @@ alter table category_rules     enable row level security;
 alter table budgets            enable row level security;
 alter table holdings           enable row level security;
 alter table holding_valuations enable row level security;
+alter table family_members     enable row level security;
 
 create policy hh_read  on households        for select using (is_member(id));
 create policy hm_read  on household_members for select using (is_member(household_id));
 
 create policy cat_all  on categories     for all using (is_member(household_id)) with check (is_member(household_id));
 create policy rule_all on category_rules for all using (is_member(household_id)) with check (is_member(household_id));
+create policy fm_all   on family_members for all using (is_member(household_id)) with check (is_member(household_id));
 
 -- Accounts: both can see names (needed to label shared expenses); only owner edits
 create policy acc_read  on accounts for select using (is_member(household_id));
@@ -396,3 +413,30 @@ select t.*, c.name as category_name, c.group_name, c.icon,
 from transactions t
 left join categories c on c.id = t.category_id
 where t.direction = 'debit' and coalesce(c.kind, 'expense') = 'expense';
+
+-- ---------------------------------------------------------------------
+-- Table permissions for signed-in users (newer Supabase projects don't add
+-- these automatically). Row Level Security still decides which rows each
+-- person can see or change. Nothing is granted to signed-out visitors.
+-- ---------------------------------------------------------------------
+grant usage on schema public to authenticated;
+grant select, insert, update, delete on all tables in schema public to authenticated;
+grant usage, select on all sequences in schema public to authenticated;
+grant execute on all functions in schema public to authenticated;
+revoke all on all tables in schema public from anon;
+
+-- v2.0 (Phase 0): rules per payee + direction, answers on questions
+alter table category_rules add column if not exists tags text[] not null default '{}';
+alter table category_rules add column if not exists direction text check (direction in ('debit', 'credit'));
+alter table category_rules drop constraint if exists category_rules_household_id_match_text_key;
+alter table category_rules drop constraint if exists category_rules_payee_direction_key;
+alter table category_rules add constraint category_rules_payee_direction_key unique nulls not distinct (household_id, match_text, direction);
+-- 2. Questions keep your answer: the choice, your note, and when.
+alter table notifications add column if not exists answer_choice text;
+alter table notifications add column if not exists answer text;
+alter table notifications add column if not exists answered_at timestamptz;
+grant select, insert, update, delete on category_rules, notifications to authenticated;
+-- v2.1: family members are per-household data (no names in code)
+-- a rule can also remember whose payment it is ("Dance class" → Classes & activities, for one child)
+alter table category_rules add column if not exists member_id uuid references family_members(id) on delete set null;
+grant select, insert, update, delete on family_members to authenticated;

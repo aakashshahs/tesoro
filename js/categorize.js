@@ -1,6 +1,8 @@
 // Categories, statement-narration parsing and auto-categorisation (v2).
 // kind: expense | income | investment | demat | transfer
 // Only 'expense' counts as household spending. Demat and investments are shown separately.
+// Nothing about a particular family lives here: who is in the family comes in as ctx.members (see members.js).
+import { findMembersIn } from './members.js';
 
 export const DEFAULT_CATEGORIES = [
   // Household
@@ -9,7 +11,7 @@ export const DEFAULT_CATEGORIES = [
   // Food
   ['Groceries & food supplies', 'Food', 'expense', 20], ['Dining out & delivery', 'Food', 'expense', 21],
   // Education
-  ['School fees – Mishka', 'Education', 'expense', 30], ['School fees – Siona', 'Education', 'expense', 31], ['Classes & activities', 'Education', 'expense', 32], ['Books & supplies', 'Education', 'expense', 33],
+  ['School fees', 'Education', 'expense', 30], ['Classes & activities', 'Education', 'expense', 32], ['Books & supplies', 'Education', 'expense', 33],
   // Lifestyle
   ['Clothes & accessories', 'Lifestyle', 'expense', 40], ['Personal care', 'Lifestyle', 'expense', 41], ['Entertainment', 'Lifestyle', 'expense', 42],
   ['Gifts given', 'Lifestyle', 'expense', 43], ['Donations', 'Lifestyle', 'expense', 44], ['Subscriptions', 'Lifestyle', 'expense', 45],
@@ -21,7 +23,7 @@ export const DEFAULT_CATEGORIES = [
   ['Miscellaneous', 'Other', 'expense', 90], ['Uncategorised', 'Other', 'expense', 99],
   // Income
   ['Salary', 'Income', 'income', 100], ['Reimbursements', 'Income', 'income', 101], ['Dividends', 'Income', 'income', 102], ['Interest', 'Income', 'income', 103],
-  ['Refunds & cashback', 'Income', 'income', 104], ['Gifts – Mishka', 'Income', 'income', 105], ['Gifts – Siona', 'Income', 'income', 106], ['Other income', 'Income', 'income', 107],
+  ['Refunds & cashback', 'Income', 'income', 104], ['Gifts received', 'Income', 'income', 105], ['Other income', 'Income', 'income', 107],
   // Investments
   ['Sukanya Samriddhi', 'Investments', 'investment', 110], ['Mutual fund SIP', 'Investments', 'investment', 111], ['Gold', 'Investments', 'investment', 112], ['Other investments', 'Investments', 'investment', 113],
   // Demat (kept separate)
@@ -98,28 +100,49 @@ const compact = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
 const firstHit = (text, list) => list.find(w => has(text, w.trim()) || (compact(w).length >= 7 && compact(text).includes(compact(w))));
 
 /**
- * categorize(narration, { rules, categories, direction, amount })
- * → { category_id, via: 'rule'|'system'|'remark'|'none', needs_review, reason, payee }
+ * categorize(narration, { rules, categories, direction, amount, members })
+ * members: the household's family members [{ id, name, nicknames }] (optional).
+ * → { category_id, via: 'rule'|'system'|'remark'|'none', needs_review, reason, payee, member_id }
+ * member_id is set for a gift received for one family member, or school fees naming one member; null otherwise.
  */
-export function categorize(text, ctx) {
-  const { rules = [], categories = [], direction = 'debit' } = ctx;
+export function categorize(text, ctx = {}) {
+  const r = categorizeInner(text, ctx);
+  if (r.member_id === undefined) {
+    r.member_id = null;
+    // school fees that name one family member belong to that member
+    const sf = (ctx.categories || []).find(c => c.name === 'School fees')?.id;
+    if (sf && r.category_id === sf && (ctx.direction || 'debit') === 'debit') {
+      const who = findMembersIn(text, ctx.members || []);
+      if (who.length === 1) r.member_id = who[0].id ?? null;
+    }
+  }
+  return r;
+}
+
+function categorizeInner(text, ctx) {
+  const { rules = [], categories = [], direction = 'debit', members = [] } = ctx;
   const byName = Object.fromEntries(categories.map(c => [c.name, c.id]));
   const id = name => byName[name] ?? null;
   const p = parseNarration(text);
   const full = `${text} ${p.account || ''}`;
   const unc = { category_id: id('Uncategorised'), via: 'none', needs_review: true, payee: p.payee };
 
-  // 0) cash gifts for the girls: a credit whose note names them (e.g. "RAKHI MISHU SIO", "MISHKA BDAY")
-  if (direction === 'credit' && p.remark && !/mishka|siona/i.test(p.payee)) {
-    const mk = /\b(mishka|mishu)\b/i.test(p.remark), sn = /\b(siona|sio)\b/i.test(p.remark);
-    if (mk || sn) return { category_id: id(mk ? 'Gifts – Mishka' : 'Gifts – Siona'), via: 'system', needs_review: mk && sn, reason: mk && sn ? 'Gift for both girls — split between Mishka and Siona?' : null, payee: p.payee };
+  // 0) money received as a gift for a family member: a credit whose note names them (e.g. "RAKHI ASHA", "ROHAN BDAY").
+  //    The sender being that member (they moved their own money) does not count.
+  if (direction === 'credit' && p.remark && members.length && id('Gifts received')) {
+    const payeeIs = new Set(findMembersIn(p.payee, members));
+    const named = findMembersIn(p.remark, members).filter(m => !payeeIs.has(m));
+    if (named.length === 1) return { category_id: id('Gifts received'), via: 'system', needs_review: false, reason: null, payee: p.payee, member_id: named[0].id ?? null };
+    if (named.length > 1) return { category_id: id('Gifts received'), via: 'system', needs_review: true, reason: 'Gift for more than one person — split it?', payee: p.payee, member_id: null };
   }
   // 1) your own rules (payee names, UPI ids, account numbers) win — account numbers first, then longest name
   const isNum = t => /^\d{8,}$/.test(t.trim());
   const sorted = [...rules].sort((a, b) => (isNum(b.match_text) - isNum(a.match_text)) || (b.match_text.length - a.match_text.length));
   for (const r of sorted) {
-    if (has(full, r.match_text) || normalize(full).includes(` ${r.match_text.toLowerCase()} `) || (r.match_text.length >= 8 && normalize(full).includes(r.match_text.toLowerCase()))) {
-      return { category_id: r.category_id, payment_mode: r.payment_mode || null, via: 'rule', needs_review: false, reason: null, payee: p.payee };
+    if (r.direction && r.direction !== direction) continue;   // a rule learnt from a payment never files a refund, and vice versa
+    // exact payee, or the rule's words appearing as whole words — never part of another word ("jio" ≠ "jiomart")
+    if (payeeKey(text) === r.match_text.toLowerCase() || has(full, r.match_text) || normalize(full).includes(` ${r.match_text.toLowerCase()} `)) {
+      return { category_id: r.category_id, payment_mode: r.payment_mode || null, tags: Array.isArray(r.tags) ? r.tags : [], via: 'rule', rule_id: r.id || null, needs_review: false, reason: null, payee: p.payee, ...(r.member_id ? { member_id: r.member_id } : {}) };
     }
   }
   // 2) built-in rules on the payee first, then the whole narration
@@ -166,4 +189,18 @@ export function cleanMerchant(text) {
   name = name.replace(/\s{2,}/g, ' ').trim();
   if (!/[a-z]{3,}/i.test(name)) name = String(text || '').slice(0, 40);
   return name.toLowerCase().replace(/\b[a-z]/g, c => c.toUpperCase()).slice(0, 40);
+}
+
+/**
+ * The key that says "same payee" for learning: an account number when the narration has one, else the payee's
+ * name from the narration (UPI / NEFT / IMPS / card), without reference numbers. Typed entries use the name typed.
+ * Built from the statement text, so renaming a transaction in Tesoro does not change what is matched.
+ */
+export function payeeKey(description, merchant = '') {
+  const p = parseNarration(description || '');
+  if (description && p.account && /^\d{8,}$/.test(p.account)) return p.account;
+  let name = description ? (p.channel === 'OTHER' ? String(description) : p.payee) : merchant;
+  name = String(name || merchant || '').toLowerCase().replace(/\b\d{6,}\b/g, ' ').replace(/[^a-z0-9@.& ]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  if (name.length < 3) name = String(merchant || '').toLowerCase().trim();
+  return name.slice(0, 60);
 }

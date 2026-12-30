@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Tesoro – style guide</title>
+  <link rel="preload" href="fonts/jakarta.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="css/app.css">
+  <script>
+    // ?theme=dark | light  (omit = follow the system). ?view=home shows the sample Home screen in the app frame.
+    const q = new URLSearchParams(location.search);
+    if (q.get('theme')) document.documentElement.dataset.theme = q.get('theme');
+  </script>
+  <style>
+    .sg-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .sg h2.sg-h { font-size: var(--fs-2); margin: 40px 0 4px; letter-spacing: -.02em; }
+    .sg .sg-p { color: var(--muted); font-size: var(--fs-4); margin-bottom: 12px; max-width: 60ch; }
+    .sg-type > * { margin: 0 0 8px; }
+    .sg-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script src="vendor/chart.umd.min.js"></script>
+  <script type="module">
+    import { esc, money, periodSwitcher, scopeSwitch, filterBar, statTile, heroCard, listRow, iconTile, sectionHead, emptyState, banner, skeleton, barList, stackedBar, chartTheme, seriesColors } from './js/ui.js';
+    import { icon } from './js/icons.js';
+
+    const q = new URLSearchParams(location.search);
+    const view = q.get('view') || 'kit';
+    const theme = q.get('theme') || 'system';
+    const link = (v, t) => `?${new URLSearchParams({ ...(v !== 'kit' ? { view: v } : {}), ...(t !== 'system' ? { theme: t } : {}) })}`;
+    const switcher = `<div class="sg-row">
+      <div class="seg">${[['kit', 'Components'], ['home', 'Sample Home']].map(([v, l]) => `<a class="btn sm ${v === view ? 'primary' : 'ghost'}" href="${link(v, theme)}">${l}</a>`).join('')}</div>
+      <div class="seg">${[['system', 'System'], ['light', 'Light'], ['dark', 'Dark']].map(([v, l]) => `<a class="btn sm ${v === theme ? 'primary' : 'ghost'}" href="${link(view, v)}">${l}</a>`).join('')}</div></div>`;
+
+    // ---------------------------------------------------------------- made-up data
+    const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const spent = [72400, 68100, 81250, 76900, 92300, 70400, 74800, 69900, 88600, 101200, 79300, 84320];
+    const moneyIn = [185000, 185000, 192500, 185000, 185000, 210000, 185000, 185000, 185000, 236000, 185000, 192000];
+    const days = 30, today = 24;
+    const rnd = (i) => (Math.sin(i * 12.9898) * 43758.5453) % 1;
+    const daily = Array.from({ length: days }, (_, i) => 1200 + Math.abs(rnd(i + 1)) * 4200 + (i === 4 ? 18000 : 0));
+    const cum = a => a.reduce((o, v, i) => (o.push((o[i - 1] || 0) + v), o), []);
+    const lastMonth = cum(daily.map((v, i) => v * (0.85 + Math.abs(rnd(i + 40)) * .3)));
+    const thisMonth = cum(daily).slice(0, today).map(v => v * 84320 / cum(daily)[today - 1]);
+    const where = [
+      ['Groceries & food', 21480, 'shopping-cart', '38 payments'], ['School fees', 18500, 'school', '1 payment'], ['Dining out & delivery', 11240, 'tools-kitchen-2', '17 payments'],
+      ['Household help', 9000, 'users', '2 payments'], ['Fuel & transport', 7630, 'car', '11 payments'], ['Subscriptions', 3870, 'device-tv', '6 payments'], ['Everything else', 12600, 'category', '24 payments'],
+    ];
+    const paid = [['Credit card', 38900], ['UPI', 26150], ['Auto-debit', 11870], ['Cash', 4800], ['Net banking', 2600]];
+
+    // ---------------------------------------------------------------- component kit
+    function kit() {
+      const sw = (name, v) => `<div class="sg-sw"><i style="background:var(${v})"></i><span>${name}</span><small>${getComputedStyle(document.documentElement).getPropertyValue(v).trim()}</small></div>`;
+      return `<main class="content sg" style="max-width:1100px;padding-bottom:64px">
+        <div class="sg-head"><div><div class="page-head" style="margin:0"><span class="brand-mark">₹</span><h1>Tesoro style guide</h1></div></div>${switcher}</div>
+
+        <h2 class="sg-h">Colour</h2><p class="sg-p">Green means your money. Red only for problems, amber only for warnings, violet only for questions. Everything else is neutral.</p>
+        <div class="sg-swatches">${[['bg', '--bg'], ['surface', '--surface'], ['surface-2', '--surface-2'], ['line', '--line'], ['ink', '--ink'], ['ink-2', '--ink-2'], ['muted', '--muted'], ['accent', '--accent'], ['accent-ink', '--accent-ink'], ['accent-soft', '--accent-soft'], ['bad', '--bad'], ['warn', '--warn'], ['question', '--question']].map(([n, v]) => sw(n, v)).join('')}</div>
+        <p class="sg-p" style="margin-top:16px">Chart series — fixed order, checked for colour-blind separation in both themes.</p>
+        <div class="sg-swatches">${['--s1', '--s2', '--s3', '--s4', '--s5', '--s6', '--s-neutral'].map(v => sw(v.slice(2), v)).join('')}</div>
+
+        <h2 class="sg-h">Type</h2><p class="sg-p">Plus Jakarta Sans. Four sizes plus one hero numeral. Amounts use tabular figures.</p>
+        <div class="card sg-type">
+          <div class="big num" style="font-size:var(--fs-hero);font-weight:750;letter-spacing:-.035em">${money(8432000)}</div>
+          <h1>Page title · 28</h1>
+          <div style="font-size:var(--fs-2);font-weight:700">Section figure · 20</div>
+          <p>Body text · 15 — Spending this month is a little higher than usual because school fees were due.</p>
+          <p class="small muted">Small / caption · 13 — Updated 2 minutes ago</p>
+          <p class="small muted num">money(): ${[850, 45210, 124500, 21000000, -3400].map(n => `${money(n)} → ${money(n, { compact: true })}`).join(' · ')}</p>
+        </div>
+
+        <div class="cols-2 grid-2">
+        <div>
+        <h2 class="sg-h">Controls</h2><p class="sg-p">periodSwitcher · scopeSwitch · filterBar · buttons</p>
+        <div class="card">
+          ${periodSwitcher({ types: [['week', 'Week'], ['month', 'Month'], ['quarter', 'Quarter'], ['fy', 'Financial year'], ['custom', 'Custom']], current: 'month', label: 'Dec 2026', canStep: { prev: true, next: false } })}
+          <div style="margin-top:16px">${scopeSwitch({ current: 'all' })}</div>
+          ${filterBar([{ key: 'all', label: 'Everything', count: 214, on: true }, { key: 'spend', label: 'Spending', count: 168 }, { key: 'in', label: 'Money in', count: 9 }, { key: 'invest', label: 'Investments', count: 12 }, { key: 'review', label: 'Needs you', count: 3 }])}
+          <div class="sg-row" style="margin-top:16px">
+            <button class="btn primary">${icon('plus', 18)}Add expense</button><button class="btn">Import</button><button class="btn accent">Save</button><button class="btn ghost">Cancel</button><button class="btn danger">Delete</button><button class="btn sm">Small</button>
+          </div>
+        </div>
+        </div>
+        <div>
+        <h2 class="sg-h">Stat tiles</h2><p class="sg-p">statTile — tone colours the value only when it means something.</p>
+        <div class="stats" style="margin-top:0">
+          ${statTile({ label: 'Per day', value: 3513, sub: '24 days so far' })}
+          ${statTile({ label: 'Money in', value: 192000, tone: 'good' })}
+          ${statTile({ label: 'Over budget', value: 4200, tone: 'bad', sub: 'Dining out' })}
+        </div>
+        <h2 class="sg-h" style="margin-top:24px">Banners</h2>
+        ${banner({ tone: 'info', text: 'Tesoro is reading 2 new statements.' })}
+        ${banner({ tone: 'warn', text: 'HDFC card statement for December is not in yet.', actionHtml: '<button class="btn sm">Import</button>' })}
+        ${banner({ tone: 'bad', text: 'A payment of ₹12,400 appears twice.', actionHtml: '<button class="btn sm">Check</button>' })}
+        </div>
+        </div>
+
+        <div class="cols-2 grid-2">
+        <div>
+        <h2 class="sg-h">Hero</h2><p class="sg-p">heroCard — one number per screen, a small line chart, a quiet “incomplete” note.</p>
+        ${heroCard({ label: 'Spent in December', value: 84320, delta: { pct: 12, label: 'vs November', up: true }, note: 'Your ICICI card statement for December isn’t imported yet, so this may be low.', chartId: 'kit-spark',
+          statsHtml: statTile({ label: 'Per day', value: 3513 }) + statTile({ label: 'Projected', value: 108900 }) + statTile({ label: 'Money in', value: 192000, tone: 'good' }) })}
+        </div>
+        <div>
+        <h2 class="sg-h">List rows</h2><p class="sg-p">listRow · sectionHead — neutral tiles, ink icons, amounts right-aligned.</p>
+        <div class="list">
+          ${listRow({ iconHtml: iconTile('shopping-cart'), title: 'BigBasket', sub: 'Groceries · GPay · today', amount: 2340, attrs: { 'data-id': 1 } })}
+          ${listRow({ iconHtml: iconTile('moneybag', { tone: 'good' }), title: 'Salary — Cotecna', sub: 'Money in · 1 Dec', amount: 192000, credit: true, attrs: { 'data-id': 2 } })}
+          ${listRow({ iconHtml: iconTile('help-circle'), title: 'UPI/9820…@ybl', sub: 'What was this?', amount: 1500, badges: [{ text: 'Question', tone: 'question' }], attrs: { 'data-id': 3 } })}
+          ${listRow({ iconHtml: iconTile('repeat'), title: 'Netflix', sub: 'Subscriptions · card', amount: 649, badges: [{ text: 'Twice?', tone: 'bad' }], attrs: { 'data-id': 4 } })}
+        </div>
+        ${sectionHead('Recent', `<button class="link">See all ${icon('chevron-right', 15)}</button>`)}
+        </div>
+        </div>
+
+        <div class="cols-2 grid-2">
+        <div>
+        <h2 class="sg-h">Bars</h2><p class="sg-p">barList — direct labels, no legend. The biggest bar is ink, the rest are quiet.</p>
+        <div class="card">${barList(where.slice(0, 5).map(([l, v, , s]) => ({ label: l, value: v, sub: s })))}</div>
+        </div>
+        <div>
+        <h2 class="sg-h">Split</h2><p class="sg-p">stackedBar — part of a whole, with a compact legend.</p>
+        <div class="card">${stackedBar(paid.map(([label, value]) => ({ label, value })))}</div>
+        </div>
+        </div>
+
+        <div class="cols-2 grid-2">
+        <div>
+        <h2 class="sg-h">Empty state</h2>
+        <div class="card">${emptyState({ iconHtml: icon('receipt-2', 24), title: 'No spending yet', text: 'Add an expense or import a bank statement to see where your money goes.', actionHtml: `<button class="btn primary">${icon('file-upload', 18)}Import a statement</button>` })}</div>
+        </div>
+        <div>
+        <h2 class="sg-h">Loading</h2>
+        ${skeleton('hero')}${skeleton('list')}
+        </div>
+        </div>
+      </main>`;
+    }
+
+    // ---------------------------------------------------------------- sample Home in the app frame
+    function home() {
+      const NAV = [['home', 'Home', 'home'], ['txns', 'Money', 'receipt-2'], ['invest', 'Invest', 'chart-line'], ['alerts', 'Questions', 'help-circle'], ['more', 'More', 'settings']];
+      const navA = (n, big) => `<a href="#${n[0]}" class="${n[0] === 'home' ? 'active' : ''}">${icon(n[2], big ? 22 : 20)}${big ? `<span>${n[1]}</span>` : n[1]}</a>`;
+      return `<div class="shell">
+        <aside class="side"><div class="brand"><span class="brand-mark">₹</span>Tesoro</div>${NAV.map(n => navA(n)).join('')}
+          <button class="btn primary">${icon('plus', 18)}Add expense</button>
+          <div class="foot"><span class="avatar sm">AK</span><div><b>Arjun</b><div class="tiny muted">Kapoor family</div></div></div></aside>
+        <div><main class="content">
+          <div class="page-head"><div class="grow"><div class="sub">Good evening</div><h1>Home</h1></div>
+            <button class="icon-btn" aria-label="Search">${icon('search', 20)}</button><button class="icon-btn bell" aria-label="Questions">${icon('bell', 20)}<span class="nbadge">3</span></button></div>
+          <div class="toolbar" style="margin-bottom:16px">${periodSwitcher({ types: [['month', 'Month'], ['quarter', 'Quarter'], ['fy', 'Year']], current: 'month', label: 'Dec 2026', canStep: { prev: true, next: false } })}${scopeSwitch({ current: 'all' })}</div>
+          <div class="cols"><div>
+            ${heroCard({ label: 'Spent in December', value: 84320, delta: { pct: 12, label: 'vs November', up: true }, chartId: 'c-run',
+              note: 'ICICI card for December isn’t imported yet — this total may be low.',
+              statsHtml: statTile({ label: 'Per day', value: 3513 }) + statTile({ label: 'Projected', value: 108900 }) + statTile({ label: 'Money in', value: 192000, tone: 'good' }) })}
+            ${sectionHead('Needs you', `<button class="link">All 5 ${icon('chevron-right', 15)}</button>`)}
+            <div class="insights">
+              <button class="insight k-question"><span class="ib">${icon('help-circle', 19)}</span><div><b>3 payments to explain</b><p>Tesoro wasn’t sure what these were for. Answer once per payee.</p></div></button>
+              <button class="insight k-warn"><span class="ib">${icon('alert-triangle', 19)}</span><div><b>Dining out at 92%</b><p>${money(11240)} of ${money(12000)} with a week to go.</p></div></button>
+              <button class="insight k-alert"><span class="ib">${icon('copy', 19)}</span><div><b>Possible double charge</b><p>Netflix ${money(649)} appears twice on 3 Dec.</p></div></button>
+            </div>
+            <div class="card"><div class="card-head"><h2>Spent vs money in</h2><div class="chart-legend"><span><i style="background:var(--s-neutral)"></i>Spent</span><span><i style="background:var(--accent)"></i>Money in</span></div></div>
+              <div class="chart-box tall"><canvas id="c-12" role="img" aria-label="Spent and money in, last 12 months"></canvas></div></div>
+          </div><div>
+            <div class="card"><div class="card-head"><h2>Where it went</h2><button class="link">All ${icon('chevron-right', 15)}</button></div>
+              ${barList(where.map(([l, v, , s]) => ({ label: l, value: v, attrs: { 'data-cat': l } })))}</div>
+            <div class="card"><div class="card-head"><h2>Paid from</h2></div>${stackedBar(paid.map(([label, value]) => ({ label, value })))}</div>
+            <div class="card"><div class="card-head"><h2>Recent</h2><button class="link">See all ${icon('chevron-right', 15)}</button></div>
+              <div class="list">
+                ${listRow({ iconHtml: iconTile('shopping-cart'), title: 'BigBasket', sub: 'Groceries · today', amount: 2340, attrs: { 'data-id': 1 } })}
+                ${listRow({ iconHtml: iconTile('tools-kitchen-2'), title: 'Swiggy', sub: 'Dining out · yesterday', amount: 486, attrs: { 'data-id': 2 } })}
+                ${listRow({ iconHtml: iconTile('car'), title: 'HP Petrol, Malad', sub: 'Fuel · 22 Dec', amount: 3000, attrs: { 'data-id': 3 } })}
+              </div></div>
+          </div></div>
+        </main></div>
+      </div>
+      <nav class="nav" aria-label="Main">${NAV.map(n => navA(n, true)).join('')}<button class="add" aria-label="Add expense">${icon('plus', 26)}</button></nav>`;
+    }
+
+    document.getElementById('root').innerHTML = view === 'home' ? home() : kit();
+
+    // ---------------------------------------------------------------- charts
+    chartTheme(window.Chart);
+    const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+    const accent = css('--accent');
+    const spark = id => {
+      const el = document.getElementById(id); if (!el) return;
+      new Chart(el, { type: 'line', data: { labels: Array.from({ length: days }, (_, i) => i + 1), datasets: [
+        { label: 'December', data: thisMonth, borderColor: accent, borderWidth: 2.5, fill: true,
+          backgroundColor: ctx => { const c = ctx.chart; if (!c.chartArea) return 'transparent'; const g = c.ctx.createLinearGradient(0, c.chartArea.top, 0, c.chartArea.bottom); g.addColorStop(0, accent + '33'); g.addColorStop(1, accent + '00'); return g; } },
+        { label: 'November', data: lastMonth, borderColor: css('--s-neutral'), borderWidth: 1.5, borderDash: [4, 4] },
+      ] }, options: { scales: { x: { display: false }, y: { display: false } }, plugins: { tooltip: { callbacks: { title: c => `Day ${c[0].label}`, label: c => `${c.dataset.label}: ${money(c.raw)}` } } } } });
+    };
+    spark('kit-spark'); spark('c-run');
+    const c12 = document.getElementById('c-12');
+    if (c12) new Chart(c12, { type: 'bar', data: { labels: MONTHS, datasets: [
+      { label: 'Spent', data: spent, backgroundColor: css('--s-neutral'), maxBarThickness: 14, categoryPercentage: .7, barPercentage: .85 },
+      { label: 'Money in', data: moneyIn, backgroundColor: accent, maxBarThickness: 14, categoryPercentage: .7, barPercentage: .85 },
+    ] }, options: { scales: { y: { ticks: { callback: v => money(v, { compact: true }) } }, x: { grid: { display: false } } },
+      plugins: { tooltip: { callbacks: { label: c => `${c.dataset.label}: ${money(c.raw)}` } } } } });
+    window.__ready = true;
+    console.log('series', seriesColors().join(' '));
+  </script>
+</body>
+</html>

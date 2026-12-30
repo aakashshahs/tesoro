@@ -18,14 +18,14 @@ const ACC_RX = /(?:account|a\/c|acct)\s*(?:no|number|num)?\.?\s*[:\-]?\s*([X*#\d
 const CARD_RX = /card\s*(?:no|number|num)\.?\s*[:\-]?\s*([X*#\dx\s-]{4,24}\d{4})\b/i;
 const last4of = s => (String(s).replace(/\D/g, '').slice(-4) || null);
 
-/** Reads what the file name says, e.g. "HDFC_Current_Acct_XXXXXXXX0002_2024.xls", "Aakash_Salaried_Acct_Statement_XXXXXXXX7841_...". */
+/** Reads what the file name says, e.g. "HDFC_Current_Acct_XXXXXXXX5678_2024.xls", "Name_Salaried_Acct_Statement_XXXXXXXX1234_...". */
 export function fromFileName(fileName) {
   const n = String(fileName).replace(/\.[a-z0-9]+$/i, '').replace(/[_\-.]+/g, ' ');
   const inst = BANKS.find(([, rx]) => rx.test(n));
   const isCard = /\b(credit\s*card|cc|card)\b/i.test(n);
   const sub = /\bcurrent\b|\bca\b/i.test(n) ? 'Current' : /\b(salar(y|ied)|savings?|sb)\b/i.test(n) ? 'Savings' : null;
   const kind = isCard ? 'credit_card' : (sub || /\b(acct|account|a c|statement of account)\b/i.test(n)) ? 'bank' : null;
-  // last 4 only when it is clearly an account/card number: after masking (XXXX7841, ****7841) or after "acct/account/card/ending/no"
+  // last 4 only when it is clearly an account/card number: after masking (XXXX1234, ****1234) or after "acct/account/card/ending/no"
   const m = n.match(/[X*x#]{2,}\s?(\d{4})(?!\d)/) || n.match(/\b(?:acct|account|a c|card|ending|no)\s*(?:no)?\s*(\d{4})(?!\d)/i);
   return { institution: inst ? inst[0] : null, kind, sub, last4: m ? m[1] : null };
 }

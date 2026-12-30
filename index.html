@@ -17,6 +17,18 @@
   <div id="app"><div class="splash"><span class="brand-mark">₹</span><p class="muted">Loading…</p></div></div>
   <div id="sheet-root"></div>
   <div id="toast" role="status" aria-live="polite"></div>
+  <script>
+    // If the app has not started after 8 s, find which file is missing and say so (instead of "Loading…" forever).
+    setTimeout(async () => {
+      const splash = document.querySelector('#app .splash'); if (!splash) return;
+      const files = ['js/app.js','js/backend.js','js/config.js','js/import.js','js/categorize.js','js/reconcile.js','js/ssy.js','js/identify.js','js/readers.js','js/agents.js','js/periods.js','js/metrics.js','js/ui.js','js/members.js','js/onboarding.js','js/icons.js','js/voice.js','js/folder.js','css/app.css','vendor/supabase.js','vendor/chart.umd.min.js','vendor/xlsx.full.min.js'];
+      const missing = [];
+      for (const f of files) { try { const r = await fetch(f, { cache: 'no-store' }); if (!r.ok) missing.push(f); } catch { missing.push(f); } }
+      splash.innerHTML = '<span class="brand-mark">₹</span>' + (missing.length
+        ? '<p><b>Tesoro could not start: ' + missing.length + ' file(s) missing on the site</b></p><p class="muted">' + missing.join('<br>') + '</p><p class="muted">Upload them to the same folder on GitHub, wait 2 minutes, then press Ctrl+Shift+R.</p>'
+        : '<p><b>Tesoro is taking longer than usual</b></p><p class="muted">All files are on the site. Press Ctrl+Shift+R. If this stays, an uploaded file may be an old version.</p>');
+    }, 8000);
+  </script>
   <script src="vendor/supabase.js"></script>
   <script src="vendor/chart.umd.min.js"></script>
   <script src="vendor/xlsx.full.min.js"></script>

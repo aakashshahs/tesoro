@@ -1,6 +1,7 @@
 // Turns a spoken or typed sentence into an expense draft.
 // e.g. "Cash transaction paid 500 to Ramesh for vegetables yesterday"
 import { categorize } from './categorize.js';
+import { findMembersIn } from './members.js';
 
 const MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
 const MON_RX = '(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
@@ -168,11 +169,12 @@ export function parseSpoken(input, ctx = {}) {
       haircut: 'Personal care', salon: 'Personal care', gift: 'Gifts given', donation: 'Donations', temple: 'Donations', electricity: 'Electricity & gas', gas: 'Electricity & gas',
       recharge: 'Mobile & internet', iron: 'Home & furniture', ironing: 'Home & furniture', laundry: 'Home & furniture', plumber: 'Home & furniture', electrician: 'Home & furniture', repair: 'Home & furniture',
       salary: 'Salary', refund: 'Refunds & cashback' };
-    const phrases = { 'car service': 'Fuel & local transport', 'bike service': 'Fuel & local transport', 'servicing': 'Fuel & local transport', 'school fees': 'School fees – Mishka', 'school bus': 'Classes & activities' };
+    const phrases = { 'car service': 'Fuel & local transport', 'bike service': 'Fuel & local transport', 'servicing': 'Fuel & local transport', 'school fees': 'School fees', 'school bus': 'Classes & activities' };
     const text = ` ${purpose} ${payee} `;
     const incomeCats = ['Salary', 'Refunds & cashback'];
     const hit = Object.entries(phrases).find(([k]) => text.includes(` ${k} `))?.[1]
-      || text.split(/\s+/).map(w => extra[w]).filter(h => h && !(direction === 'debit' && incomeCats.includes(h)))[0];
+      || text.split(/\s+/).map(w => extra[w]).filter(h => h && !(direction === 'debit' && incomeCats.includes(h)))[0]
+      || Object.entries(phrases).find(([k]) => ` ${s} `.includes(` ${k} `))?.[1];   // "school fees for Asha": the phrase sits outside the purpose
     if (hit) category_id = ctx.categories.find(c => c.name === hit)?.id || null;
     if (!category_id) {
       const r = categorize(`${purpose} ${payee}`, { rules: ctx.rules || [], categories: ctx.categories });
@@ -180,7 +182,13 @@ export function parseSpoken(input, ctx = {}) {
     }
     if (!category_id) missing.push('category');
   }
-  return { amount, direction, payment_mode, merchant, notes, txn_date, category_id, missing };
+  // "school fees for Asha" → that family member (ctx.members, optional)
+  let member_id = null;
+  if (category_id && ctx.categories?.find(c => c.id === category_id)?.name === 'School fees') {
+    const who = findMembersIn(String(input || ""), ctx.members || []);
+    if (who.length === 1) member_id = who[0].id ?? null;
+  }
+  return { amount, direction, payment_mode, merchant, notes, txn_date, category_id, member_id, missing };
 }
 
 /** Browser speech recognition, if available. */

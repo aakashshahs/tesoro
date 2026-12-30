@@ -37,6 +37,7 @@ export function statementFacts(rows, headerIdx) {
  * ctx: { rows, headerIdx, built: {txns, meta, skippedRows}, existing: [db txns for this account in range], stored: [{balance_date, balance}] }
  */
 export function checkStatement(ctx) {
+  if (ctx.kind === 'credit_card') return checkCardStatement(ctx);
   const { rows, headerIdx, built, existing = [], stored = [] } = ctx;
   const { txns, meta, skippedRows } = built;
   const facts = statementFacts(rows, headerIdx);
@@ -114,6 +115,93 @@ export function checkStatement(ctx) {
     else add('overlap', 'No double counting', 'pass', `${already} already in Tesoro will be skipped; ${txns.length - already} new.`);
   } else add('overlap', 'No double counting', 'pass', 'Nothing saved yet for this account in this period — all transactions are new.');
 
+  return finish();
+
+  function finish() {
+    const status = checks.some(c => c.status === 'fail') ? 'fail' : checks.some(c => c.status === 'warn') ? 'warn' : 'pass';
+    return { status, checks, eod, opening, closing, from, to, facts };
+  }
+}
+
+// ---------------------------------------------------------------- credit cards
+/** Reads a card statement's own summary: Opening Bal − Payment/Credit + Purchases/Debits + Finance Charges = Total Dues, and the statement date. */
+export function cardFacts(rows) {
+  const f = { statementDate: null, dueDate: null, opening: null, payments: null, purchases: null, finance: null, totalDues: null, totalAmountDue: null };
+  const L = { opening: /opening\s*bal/i, payments: /payments?\s*\/?\s*credits?/i, purchases: /purchases?\s*\/?\s*debits?/i, finance: /finance\s*charges?/i, totalDues: /^total\s*dues$/i };
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i].map(c => String(c ?? '').trim());
+    const val = k => { const j = r.findIndex(c => k.test(c)); if (j < 0) return null; const v = r.slice(j + 1).find(c => c !== ''); return v ?? null; };
+    if (!f.statementDate && val(/^statement\s*date$/i)) f.statementDate = parseDate(val(/^statement\s*date$/i));
+    if (!f.dueDate && val(/^payment\s*due\s*date$/i)) f.dueDate = parseDate(val(/^payment\s*due\s*date$/i));
+    if (f.totalAmountDue == null && val(/^total\s*amount\s*due$/i)) f.totalAmountDue = num(val(/^total\s*amount\s*due$/i));
+    if (r.some(c => L.opening.test(c)) && r.some(c => L.totalDues.test(c))) {
+      let j = i + 1; while (j < rows.length && !rows[j].some(c => String(c ?? '').trim() !== '')) j++;
+      if (j >= rows.length) continue;
+      for (const [k, rx] of Object.entries(L)) { const col = r.findIndex(c => rx.test(c)); if (col >= 0) { const v = num(rows[j][col]); if (v != null) f[k] = v; } }
+    }
+  }
+  return f;
+}
+
+function checkCardStatement(ctx) {
+  const { rows, built, existing = [], stored = [] } = ctx;
+  const { txns, meta, skippedRows } = built;
+  const facts = cardFacts(rows);
+  const checks = [];
+  const add = (id, label, status, detail) => checks.push({ id, label, status, detail });
+  let opening = null, closing = null;
+  const dates = txns.map(t => t.txn_date).sort();
+  const from = dates[0] || null, to = facts.statementDate || dates.at(-1) || null;
+  const eod = {};
+  if (!txns.length) { add('rows', 'Transactions found', 'fail', 'No transactions could be read from this file.'); return finish(); }
+
+  const firstRow = meta[0].row, lastRow = meta[meta.length - 1].row;
+  const unexplained = skippedRows.filter(s => s.row > firstRow && s.row < lastRow && s.reason !== 'separator');
+  if (unexplained.length) add('complete', 'Every row read', 'fail', `${unexplained.length} row(s) inside the statement could not be read, e.g. row ${unexplained[0].row + 1}: ${unexplained[0].cells.filter(Boolean).slice(0, 4).join(' · ')}`);
+  else add('complete', 'Every row read', 'pass', `${txns.length} transactions; ${skippedRows.length} heading/footer lines ignored.`);
+
+  const dr = txns.filter(t => t.direction === 'debit'), cr = txns.filter(t => t.direction === 'credit');
+  const sDr = r2(dr.reduce((a, t) => a + t.amount, 0)), sCr = r2(cr.reduce((a, t) => a + t.amount, 0));
+  if (facts.opening == null || facts.payments == null || facts.purchases == null || facts.totalDues == null) {
+    add('summary', "Matches the card's summary", 'fail', `The account summary (opening, payments, purchases, total dues) couldn't be read, so this statement can't be proven complete.`);
+  } else {
+    const fin = facts.finance || 0;
+    opening = facts.opening;
+    closing = r2(facts.opening - facts.payments + facts.purchases + fin);
+    const diffs = [];
+    if (!eq(sCr, facts.payments)) diffs.push(`payments & credits ${fmt(sCr)} vs card ${fmt(facts.payments)}`);
+    if (!eq(sDr, r2(facts.purchases + fin))) diffs.push(`purchases & charges ${fmt(sDr)} vs card ${fmt(r2(facts.purchases + fin))}`);
+    const gap = Math.abs(closing - facts.totalDues);
+    if (gap >= 1) diffs.push(`the card's own summary doesn't add up: ${fmt(facts.opening)} − ${fmt(facts.payments)} + ${fmt(facts.purchases)} + ${fmt(fin)} = ${fmt(closing)}, but Total Dues says ${fmt(facts.totalDues)}`);
+    if (diffs.length) add('summary', "Matches the card's summary", 'fail', diffs.join('; '));
+    else add('summary', "Matches the card's summary", 'pass', `${cr.length} payments/credits ${fmt(sCr)} · ${dr.length} purchases/charges ${fmt(sDr)} — exactly as printed. Opening ${fmt(opening)} → owed ${fmt(closing)}${gap >= 0.005 ? ` (the card shows ${fmt(facts.totalDues)}: it drops the ${fmt(r2(gap))} in paise)` : ''}.`);
+  }
+
+  if (!facts.statementDate) add('period', 'Dates within the period', 'warn', `No statement date found; transactions run ${dates[0]} to ${dates.at(-1)}.`);
+  else {
+    const late = txns.filter(t => t.txn_date > facts.statementDate);
+    if (late.length) add('period', 'Dates within the period', 'fail', `${late.length} transaction(s) dated after the statement date ${facts.statementDate}.`);
+    else add('period', 'Dates within the period', 'pass', `${dates[0]} to ${dates.at(-1)}, statement date ${facts.statementDate}.`);
+  }
+
+  if (closing != null && facts.statementDate) eod[facts.statementDate] = closing;
+  if (closing != null && stored.length) {
+    const same = stored.find(s => s.balance_date === facts.statementDate);
+    if (same && !eq(same.balance, closing)) add('continuity', 'Agrees with earlier statements', 'fail', `A statement dated ${facts.statementDate} was imported before with ${fmt(same.balance)} owed; this file says ${fmt(closing)}.`);
+    else {
+      const before = stored.filter(s => s.balance_date < (facts.statementDate || dates[0])).sort((a, b) => a.balance_date < b.balance_date ? 1 : -1)[0];
+      if (before && !eq(before.balance, opening)) add('continuity', 'Agrees with earlier statements', 'warn', `Gap: the statement of ${before.balance_date} ended at ${fmt(before.balance)} owed, but this one opens at ${fmt(opening)}. A statement in between is missing.`);
+      else add('continuity', 'Agrees with earlier statements', 'pass', before ? `Opens at ${fmt(opening)} — exactly where the ${before.balance_date} statement ended.` : 'No clash with earlier statements.');
+    }
+  }
+
+  if (existing.length) {
+    const hashes = new Set(txns.map(t => t.dedupe_hash));
+    const already = txns.filter(t => existing.some(e => e.dedupe_hash === t.dedupe_hash)).length;
+    const missing = existing.filter(e => e.source === 'import' && e.txn_date >= from && e.txn_date <= to && !hashes.has(e.dedupe_hash));
+    if (missing.length) add('overlap', 'No conflicts with saved data', 'warn', `${missing.length} transaction(s) already saved for this card in this period are not in this file, e.g. ${missing[0].txn_date} ${fmt(missing[0].amount)}.`);
+    else add('overlap', 'No double counting', 'pass', `${already} already in Tesoro will be skipped; ${txns.length - already} new.`);
+  } else add('overlap', 'No double counting', 'pass', 'Nothing saved yet for this card in this period — all transactions are new.');
   return finish();
 
   function finish() {
