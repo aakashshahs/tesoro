@@ -1,5 +1,5 @@
 // Offline shell: app files are cached; data always comes from the network (Supabase).
-const CACHE = 'tesoro-v2.4';
+const CACHE = 'tesoro-v2.6';
 const SHELL = ['./', 'index.html', 'css/app.css', 'js/app.js', 'js/backend.js', 'js/config.js', 'js/import.js', 'js/categorize.js', 'js/icons.js', 'js/voice.js', 'js/folder.js', 'js/reconcile.js', 'js/identify.js', 'js/readers.js', 'js/agents.js', 'js/ssy.js', 'js/periods.js', 'js/metrics.js', 'js/ui.js', 'js/members.js', 'js/onboarding.js', 'js/notes.js', 'js/pdftext.js', 'js/investreaders.js', 'vendor/pdf.min.mjs', 'vendor/pdf.worker.min.mjs', 'fonts/jakarta.woff2',
   'vendor/supabase.js', 'vendor/chart.umd.min.js', 'vendor/xlsx.full.min.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon.svg'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())); });

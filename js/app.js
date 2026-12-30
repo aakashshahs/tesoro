@@ -1389,7 +1389,8 @@ function markOwnTransfers(txns, account) {
 }
 async function closeImportQuestions(fileName) {
   const open = await api.select('notifications', { eq: { owner_id: me(), status: 'open', kind: 'import' } }).catch(() => []);
-  for (const n of open.filter(n => n.severity === 'warn' || (fileName && String(n.fingerprint || '').endsWith(':' + fileName)))) await api.update('notifications', n.id, { status: 'resolved', resolved_at: new Date().toISOString() });
+  // at a full sweep every old "not imported" question is closed: a file that still can't be read raises it again at the next sync
+  for (const n of open.filter(n => !fileName || n.severity === 'warn' || String(n.fingerprint || '').endsWith(':' + fileName))) await api.update('notifications', n.id, { status: 'resolved', resolved_at: new Date().toISOString() });
 }
 /** Creates or updates notifications (one per fingerprint; a resolved one is not reopened). */
 async function notify(list) {
@@ -1400,7 +1401,7 @@ async function notify(list) {
   const fresh = rows.filter(r => !byFp[r.fingerprint]);
   const upd = rows.filter(r => byFp[r.fingerprint] && byFp[r.fingerprint].status === 'open');
   // a question closed automatically (not answered by you) comes back when its condition is true again
-  const back = rows.filter(r => byFp[r.fingerprint] && byFp[r.fingerprint].status === 'resolved' && !byFp[r.fingerprint].answer_choice && r.kind === 'review');
+  const back = rows.filter(r => byFp[r.fingerprint] && byFp[r.fingerprint].status === 'resolved' && !byFp[r.fingerprint].answer_choice && (r.kind === 'review' || r.kind === 'import'));
   for (const r of back) await api.update('notifications', byFp[r.fingerprint].id, { status: 'open', resolved_at: null, title: r.title, body: r.body, severity: r.severity, ref: r.ref });
   if (fresh.length) await api.insert('notifications', fresh);
   for (const r of upd) await api.update('notifications', byFp[r.fingerprint].id, { title: r.title, body: r.body, severity: r.severity, ref: r.ref });
@@ -1429,19 +1430,22 @@ async function runReconciliation() {
     const bs = batches.filter(b => b.account_id === a.id && b.period_from).sort((x, y) => (x.period_from < y.period_from ? -1 : 1));
     const merged = [];
     for (const b of bs) { const last = merged.at(-1); if (last && b.period_from <= addDays(last.to, 1)) { if (b.period_to > last.to) { last.to = b.period_to; last.closing = b.closing_balance; } } else merged.push({ from: b.period_from, to: b.period_to, opening: b.opening_balance, closing: b.closing_balance }); }
-    for (let i = 1; i < merged.length; i++) found.push({ kind: 'gap', severity: 'question', title: `${a.name}: statements missing`, body: `Nothing loaded from ${addDays(merged[i - 1].to, 1)} to ${addDays(merged[i].from, -1)}. Please add that statement so no transaction is missed.`, fingerprint: `gap:${a.id}:${merged[i - 1].to}:${merged[i].from}` });
+    // a gap of a few days between statements is the bank's billing day or a weekend, not a missing statement
+    for (let i = 1; i < merged.length; i++) if (dayDiff(merged[i - 1].to, merged[i].from) > 5) found.push({ kind: 'gap', severity: 'question', title: `${a.name}: statements missing`, body: `Nothing loaded from ${addDays(merged[i - 1].to, 1)} to ${addDays(merged[i].from, -1)}. Please add that statement so no transaction is missed.`, fingerprint: `gap:${a.id}:${merged[i - 1].to}:${merged[i].from}` });
     const failed = bs.filter(b => b.status === 'warn');
     report.accounts.push({ account: a, ranges: merged, statements: bs.length, warnings: failed.length, txns: mine.filter(t => t.account_id === a.id).length });
   }
   { const gaps = found.filter(f => f.kind === 'gap').length; aEmit('reconciler', 'Statement coverage', { level: gaps ? 'question' : 'pass', detail: `${report.accounts.length} accounts · ${gaps ? gaps + ' gap(s) between statements' : 'no gaps between loaded statements'}` }); }
-  // 2. Transfers between your own accounts must appear on both sides
+  // 2. Transfers between your own accounts must appear on both sides. Unpaired ones are written to Activity, not asked:
+  // they can't cause double counting, and the other statement usually just isn't loaded yet (owner's rule, 31 Dec 2026)
+  const quiet = [];
   const selfId = S.categories.find(c => c.name === 'Self transfer')?.id;
   const outs = mine.filter(t => t.category_id === selfId && t.direction === 'debit' && t.account_id);
   const coverage = report.accounts.flatMap(r => r.ranges.map(g => ({ account_id: r.account.id, from: g.from, to: g.to })));
   const credits = mine.filter(t => t.direction === 'credit' && t.account_id);
   const tp = pairTransfers(outs, credits, coverage);
   report.transfers = { matched: tp.matched.length, unmatched: tp.unmatched.length, notLoaded: tp.notLoaded.length };
-  tp.unmatched.forEach(o => found.push({ kind: 'transfer', severity: 'question', title: `Transfer of ${fmt(o.amount)} on ${dLabel(o.txn_date)} not found in the other account`, body: `${acct(o.account_id)?.name || 'An account'} sent ${fmt(o.amount)} as a self transfer, but no matching credit appears in your other loaded accounts within 3 days. Where did it go?`, ref: { txn: o.id }, fingerprint: `transfer:${o.id}` }));
+  tp.unmatched.forEach(o => (ASK_TRANSFERS ? found : quiet).push({ kind: 'transfer', severity: 'question', title: `Transfer of ${fmt(o.amount)} on ${dLabel(o.txn_date)} not found in the other account`, body: `${acct(o.account_id)?.name || 'An account'} sent ${fmt(o.amount)} as a self transfer, but no matching credit appears in your other loaded accounts within 3 days. Where did it go?`, ref: { txn: o.id }, fingerprint: `transfer:${o.id}` }));
   // a credit that pairs exactly with money you sent from your own account is that same money arriving: label it
   // Self transfer on both sides automatically, so it is neither income nor spending (owner's rule, 31 Dec 2026)
   for (const [o, c] of tp.matched) for (const t of [o, c]) if (t.category_id !== selfId && selfId) { await api.update('transactions', t.id, { category_id: selfId, needs_review: false, review_reason: null }); t.category_id = selfId; }
@@ -1457,8 +1461,8 @@ async function runReconciliation() {
   const bp = pairTransfers(billOuts, cardIns, cardCov);
   const back = pairTransfers(cardIns, billOuts, bankCov);
   report.cardBills = { matched: bp.matched.length, unmatched: bp.unmatched.length + back.unmatched.length, notLoaded: bp.notLoaded.length + back.notLoaded.length };
-  bp.unmatched.forEach(o => found.push({ kind: 'cardbill', severity: 'question', title: `Card payment of ${fmt(o.amount)} on ${dLabel(o.txn_date)} not found on a card statement`, body: `${acct(o.account_id)?.name || 'Your bank'} paid ${fmt(o.amount)} towards a credit card, but no loaded card statement shows it arriving within 3 days. Which card was it for — or is that card's statement not loaded yet?`, ref: { txn: o.id }, fingerprint: `cardbill:${o.id}` }));
-  back.unmatched.forEach(c => found.push({ kind: 'cardbill', severity: 'question', title: `${acct(c.account_id)?.name || 'Card'} received ${fmt(c.amount)} on ${dLabel(c.txn_date)} — paid from where?`, body: `No loaded bank account shows this payment leaving within 3 days. Was it paid from another account (e.g. one not in Tesoro), or through CRED?`, ref: { txn: c.id }, fingerprint: `cardbill-in:${c.id}` }));
+  bp.unmatched.forEach(o => (ASK_TRANSFERS ? found : quiet).push({ kind: 'cardbill', severity: 'question', title: `Card payment of ${fmt(o.amount)} on ${dLabel(o.txn_date)} not found on a card statement`, body: `${acct(o.account_id)?.name || 'Your bank'} paid ${fmt(o.amount)} towards a credit card, but no loaded card statement shows it arriving within 3 days. Which card was it for — or is that card's statement not loaded yet?`, ref: { txn: o.id }, fingerprint: `cardbill:${o.id}` }));
+  back.unmatched.forEach(c => (ASK_TRANSFERS ? found : quiet).push({ kind: 'cardbill', severity: 'question', title: `${acct(c.account_id)?.name || 'Card'} received ${fmt(c.amount)} on ${dLabel(c.txn_date)} — paid from where?`, body: `No loaded bank account shows this payment leaving within 3 days. Was it paid from another account (e.g. one not in Tesoro), or through CRED?`, ref: { txn: c.id }, fingerprint: `cardbill-in:${c.id}` }));
   aEmit('reconciler', 'Card bills on both sides', { level: report.cardBills.unmatched ? 'question' : 'pass', detail: `${report.cardBills.matched} paired · ${report.cardBills.unmatched} unpaired · ${report.cardBills.notLoaded} other side not loaded yet` });
   // 3. Manual entries that may duplicate an imported one
   const dups = possibleDuplicates(mine);
@@ -1493,6 +1497,8 @@ async function runReconciliation() {
   await refreshBadge();
   return report;
 }
+const ASK_TRANSFERS = false;
+const dayDiff = (a, b) => Math.round((new Date(b + 'T00:00') - new Date(a + 'T00:00')) / 864e5);
 const addDays = (iso, n) => { const d = new Date(iso + 'T00:00'); d.setDate(d.getDate() + n); return isoDate(d); };
 async function refreshBadge() {
   const open = (await api.select('notifications', { eq: { owner_id: me() } })).filter(n => n.status === 'open');
@@ -2059,7 +2065,7 @@ function screenMore(main) {
         <div class="row" data-sw="wife@demo">${tile('user', '--c-rose', 'sm')}<div class="mid"><span class="t1">View as “Wife”</span><span class="t2">Check what's private vs shared</span></div></div>
         <div class="row" id="reset">${tile('refresh', '--c-gray', 'sm')}<div class="mid"><span class="t1">Reset demo data</span></div></div></div>` : ''}
       <button class="btn danger block" id="out" style="margin-top:22px">${icon('logout', 18)}Sign out</button>
-      <p class="tiny muted" style="text-align:center;margin-top:12px">${APP_NAME} v2.4 · ${isDemo ? 'demo mode' : 'connected'}</p>
+      <p class="tiny muted" style="text-align:center;margin-top:12px">${APP_NAME} v2.6 · ${isDemo ? 'demo mode' : 'connected'}</p>
     </div></div>`;
   loadIdentities(main);
   if ($('#folder-card', main)) loadFolderCard(main);

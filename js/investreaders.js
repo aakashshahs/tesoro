@@ -127,7 +127,9 @@ export function parseEpfPassbook(lines) {
     let particulars = m[4];
     // wrapped text above/below a row ("TRANSFER IN (Old Member" / ":THTHA… )") belongs to it
     if (/^Id-?$/i.test(particulars) || /TRANSFER/i.test(L[k - 1] || '') && !/\d{2}-\d{2}-\d{4}/.test(L[k - 1])) particulars = `${L[k - 1] || ''} ${particulars} ${/^:/.test(L[k + 1] || '') ? L[k + 1] : ''}`.replace(/\s+/g, ' ').trim();
-    const kind = /TRANSFER IN|VDR/i.test(particulars) ? 'transfer-in' : /Cont\. for/i.test(particulars) ? 'contribution' : m[3] === 'DR' ? 'withdrawal' : 'other';
+    // wording changes between years ("Cont. for Due-Month", "Contribution For …", arrears): any credit that is not a
+    // transfer-in is money paid in, any debit is money taken out
+    const kind = /TRANSFER IN|VDR/i.test(particulars) ? 'transfer-in' : m[3] === 'DR' ? 'withdrawal' : 'contribution';
     out.rows.push({ wageMonth: m[1], date: dmy(m[2]), type: m[3], particulars, kind, wagesEpf: num(m[5]), wagesEps: num(m[6]), employee: num(m[7]), employer: num(m[8]), pension: num(m[9]) });
   }
   out.checks = checkEpf(out);
