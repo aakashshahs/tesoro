@@ -11,6 +11,7 @@ Your data sits in your own free Supabase database. Each person's private expense
 - Auto-categorisation using built-in Indian merchant keywords plus rules it learns when you fix a category.
 - Dashboards: monthly total, change vs last month, projected month-end total, category doughnut, payment-mode split, day-by-day, a 6-month trend, top merchants, recurring payments and subscriptions, and budget alerts.
 - Investments: stocks, mutual funds, FD, PPF, EPF, NPS, Sukanya Samriddhi, gold, real estate and other. Each investment has a family member and a platform. Both of you can see all investments.
+- **Tags** on any expense or investment (e.g. #goa2026, #mishka) and a **Search** screen across every date: expenses, income and investments, with bulk tagging.
 - Export to CSV. Works offline once loaded (the app screens only; your data needs internet).
 
 **Coming next:** PDF and password-protected PDF statements; Zerodha / HDFC Sec / ICICI Direct / Religare holdings import; mutual fund CAS; EPF passbook; Account Aggregator (direct bank fetch).
@@ -24,7 +25,7 @@ Under **More → Demo tools** you can switch between "Me" and "Wife" to check wh
 ### 1. Supabase (database + login)
 1. Go to supabase.com and create a project. Pick the region closest to you.
 2. Open **SQL Editor → New query**, paste the whole of `schema.sql`, and click **Run**.
-   - If you already ran the *first* schema.sql I sent on 28 Nov, run `migration_v1_1.sql` instead.
+   - **Already ran an earlier schema.sql?** Run `migration_v1_5.sql` once instead (safe to re-run). It adds the new categories, the Review inbox, Bank & cash / Insurance, and your starter rules.
 3. Go to **Project Settings → API** and copy the **Project URL** and the **anon public** key.
 4. Paste them into `js/config.js`:
    ```js
@@ -57,10 +58,15 @@ Upload the changed files to the same GitHub repo. Phones pick up the new version
 | Path | What it is |
 |---|---|
 | `schema.sql` | Database tables, privacy rules, default categories |
-| `migration_v1_1.sql` | Upgrade for anyone who ran the 28 Nov schema |
+| `migration_v1_5.sql` | One-time upgrade if you ran an earlier schema.sql |
 | `js/config.js` | Your Supabase URL + key |
 | `js/app.js` | Screens, dashboards, forms |
 | `js/import.js` | Statement reader and column matching |
 | `js/categorize.js` | Categories, keyword rules, payment-mode detection |
 | `js/backend.js` | Supabase connection + demo mode |
 | `vendor/` | Supabase client, Chart.js, SheetJS (bundled, so there's no CDN dependency) |
+
+## Reconciliation & tests
+- Every statement is checked **before** anything is saved: every row read, running balance on every row, the bank's own summary (counts, debits, credits, opening, closing), dates inside the period, agreement with earlier statements, and double counting. **Any failure blocks the import.**
+- **Checks & alerts** re-checks all saved data: statement gaps, self transfers on both sides, manual entries that may duplicate imported ones, review items, SSY interest (lowest balance after the 5th, credited 31 March, ₹1.5 lakh limit), premiums due. It never changes amounts or merges on its own — it asks.
+- Developer tests: `node tests/run.mjs` (made-up data only). Run after every change to a reader.

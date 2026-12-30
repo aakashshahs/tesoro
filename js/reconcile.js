@@ -1,0 +1,156 @@
+// Reconciliation: deterministic checks run on EVERY statement before anything is saved.
+// Rule: nothing is assumed. A check either proves the numbers agree, or it fails / asks a question.
+import { parseDate, parseAmount } from './import.js';
+
+const r2 = n => Math.round(n * 100) / 100;
+const eq = (a, b) => Math.abs(r2(a) - r2(b)) < 0.005;
+const fmt = n => '₹' + Number(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const num = v => { if (v === '' || v == null) return null; if (typeof v === 'number') return v; const a = parseAmount(v); return a ? a.value : (/^0+(\.0+)?$/.test(String(v).trim()) ? 0 : null); };
+
+/** Reads the statement's own facts: period ("From … To …") and the summary block (opening, debits, credits, closing, counts). */
+export function statementFacts(rows, headerIdx) {
+  const f = { from: null, to: null, opening: null, closing: null, debits: null, credits: null, drCount: null, crCount: null };
+  const L = { opening: /opening\s*bal/i, closing: /closing\s*bal/i, debits: /^(total\s*)?debits?$|^withdrawals?$/i, credits: /^(total\s*)?credits?$|^deposits?$/i, drCount: /dr\.?\s*count|debit\s*count/i, crCount: /cr\.?\s*count|credit\s*count/i };
+  for (let i = 0; i < rows.length; i++) {
+    if (i === headerIdx) continue;
+    const r = rows[i].map(c => String(c ?? '').trim());
+    const line = r.join(' ');
+    const m = line.match(/from\s*:?\s*(\d{1,2}[\/\-.][a-z0-9]{1,3}[\/\-.]\d{2,4})\s*to\s*:?\s*(\d{1,2}[\/\-.][a-z0-9]{1,3}[\/\-.]\d{2,4})/i);
+    if (m && !f.from) { f.from = parseDate(m[1]); f.to = parseDate(m[2]); }
+    const isLabelRow = r.some(c => L.opening.test(c)) || r.some(c => L.drCount.test(c) || L.crCount.test(c));
+    if (!isLabelRow) continue;
+    let j = i + 1;
+    while (j < rows.length && !rows[j].some(c => String(c ?? '').trim() !== '')) j++;
+    if (j >= rows.length) continue;
+    for (const [k, rx] of Object.entries(L)) {
+      const col = r.findIndex(c => rx.test(c));
+      if (col < 0) continue;
+      const v = num(rows[j][col]);
+      if (v != null) f[k] = v;
+    }
+  }
+  return f;
+}
+
+/**
+ * Runs all file-level checks. Returns { status: 'pass'|'warn'|'fail', checks: [...], eod: {date: balance}, opening, closing, from, to }.
+ * ctx: { rows, headerIdx, built: {txns, meta, skippedRows}, existing: [db txns for this account in range], stored: [{balance_date, balance}] }
+ */
+export function checkStatement(ctx) {
+  const { rows, headerIdx, built, existing = [], stored = [] } = ctx;
+  const { txns, meta, skippedRows } = built;
+  const facts = statementFacts(rows, headerIdx);
+  const checks = [];
+  const add = (id, label, status, detail) => checks.push({ id, label, status, detail });
+  if (!txns.length) { add('rows', 'Transactions found', 'fail', 'No transactions could be read from this file.'); return finish(); }
+
+  // 1. Completeness: every row between the first and last transaction is either a transaction or a separator line.
+  const firstRow = meta[0].row, lastRow = meta[meta.length - 1].row;
+  const unexplained = skippedRows.filter(s => s.row > firstRow && s.row < lastRow && s.reason !== 'separator');
+  if (unexplained.length) add('complete', 'Every row read', 'fail', `${unexplained.length} row(s) inside the statement could not be read, e.g. row ${unexplained[0].row + 1}: ${unexplained[0].cells.filter(Boolean).slice(0, 4).join(' · ')}`);
+  else add('complete', 'Every row read', 'pass', `${txns.length} transactions; ${skippedRows.length} heading/footer/separator lines ignored.`);
+
+  // 2. Running balance: previous balance − debit + credit must equal the printed balance on EVERY row.
+  const hasBal = meta.every(m => m.balance != null);
+  let opening = null, closing = null;
+  if (hasBal) {
+    const bad = [];
+    for (let i = 1; i < txns.length; i++) {
+      const t = txns[i];
+      const expect = meta[i - 1].balance + (t.direction === 'credit' ? t.amount : -t.amount);
+      if (!eq(expect, meta[i].balance)) bad.push({ i, expect, got: meta[i].balance });
+    }
+    const t0 = txns[0];
+    opening = r2(meta[0].balance - (t0.direction === 'credit' ? t0.amount : -t0.amount));
+    closing = meta[meta.length - 1].balance;
+    if (bad.length) add('chain', 'Running balance', 'fail', `${bad.length} row(s) don't add up. First at row ${meta[bad[0].i].row + 1} (${txns[bad[0].i].txn_date}): expected ${fmt(bad[0].expect)}, statement shows ${fmt(bad[0].got)}.`);
+    else add('chain', 'Running balance', 'pass', `All ${txns.length} rows add up from ${fmt(opening)} to ${fmt(closing)}.`);
+  } else add('chain', 'Running balance', 'warn', 'This file has no balance column, so row-by-row balance checking is not possible.');
+
+  // 3. Statement summary printed by the bank.
+  const dr = txns.filter(t => t.direction === 'debit'), cr = txns.filter(t => t.direction === 'credit');
+  const sDr = r2(dr.reduce((a, t) => a + t.amount, 0)), sCr = r2(cr.reduce((a, t) => a + t.amount, 0));
+  const hasSummary = facts.debits != null || facts.credits != null || facts.opening != null;
+  if (hasSummary) {
+    const diffs = [];
+    if (facts.debits != null && !eq(facts.debits, sDr)) diffs.push(`debits ${fmt(sDr)} vs bank ${fmt(facts.debits)}`);
+    if (facts.credits != null && !eq(facts.credits, sCr)) diffs.push(`credits ${fmt(sCr)} vs bank ${fmt(facts.credits)}`);
+    if (facts.drCount != null && facts.drCount !== dr.length) diffs.push(`${dr.length} debits vs bank ${facts.drCount}`);
+    if (facts.crCount != null && facts.crCount !== cr.length) diffs.push(`${cr.length} credits vs bank ${facts.crCount}`);
+    if (facts.opening != null && opening != null && !eq(facts.opening, opening)) diffs.push(`opening ${fmt(opening)} vs bank ${fmt(facts.opening)}`);
+    if (facts.closing != null && closing != null && !eq(facts.closing, closing)) diffs.push(`closing ${fmt(closing)} vs bank ${fmt(facts.closing)}`);
+    if (facts.opening != null && facts.closing != null && facts.debits != null && facts.credits != null && !eq(facts.opening - facts.debits + facts.credits, facts.closing)) diffs.push('the bank summary itself does not add up');
+    if (diffs.length) add('summary', "Matches the bank's summary", 'fail', diffs.join('; '));
+    else add('summary', "Matches the bank's summary", 'pass', `${dr.length} debits ${fmt(sDr)} · ${cr.length} credits ${fmt(sCr)} — exactly as printed.`);
+  } else add('summary', "Matches the bank's summary", 'warn', `No summary block in this file. Read ${dr.length} debits ${fmt(sDr)} and ${cr.length} credits ${fmt(sCr)} — please compare with your statement.`);
+
+  // 4. Dates inside the statement period.
+  const dates = txns.map(t => t.txn_date).sort();
+  const from = facts.from || dates[0], to = facts.to || dates.at(-1);
+  const outside = facts.from && facts.to ? txns.filter(t => t.txn_date < facts.from || t.txn_date > facts.to) : [];
+  if (outside.length) add('period', 'Dates within the period', 'fail', `${outside.length} transaction(s) dated outside ${facts.from} – ${facts.to}.`);
+  else add('period', 'Dates within the period', 'pass', `${dates[0]} to ${dates.at(-1)}${facts.from ? ` (statement period ${facts.from} – ${facts.to})` : ''}.`);
+
+  // 5. End-of-day balances, used for continuity with earlier statements of the same account.
+  const eod = {};
+  if (hasBal) txns.forEach((t, i) => { eod[t.txn_date] = meta[i].balance; });
+  if (hasBal && stored.length) {
+    const clash = stored.filter(s => eod[s.balance_date] != null && !eq(eod[s.balance_date], s.balance));
+    if (clash.length) add('continuity', 'Agrees with earlier statements', 'fail', `${clash.length} day(s) where this file's balance differs from an earlier import, e.g. ${clash[0].balance_date}: ${fmt(eod[clash[0].balance_date])} vs ${fmt(clash[0].balance)}.`);
+    else {
+      const before = stored.filter(s => s.balance_date < dates[0]).sort((a, b) => a.balance_date < b.balance_date ? 1 : -1)[0];
+      if (before && !eq(before.balance, opening)) add('continuity', 'Agrees with earlier statements', 'warn', `Gap: the earlier statement ended at ${fmt(before.balance)} on ${before.balance_date}, but this one opens at ${fmt(opening)}. Statements between ${before.balance_date} and ${dates[0]} are missing.`);
+      else add('continuity', 'Agrees with earlier statements', 'pass', before ? `Opens at ${fmt(opening)} — exactly where the earlier statement ended (${before.balance_date}).` : 'Overlapping days agree with earlier imports.');
+    }
+  }
+
+  // 6. Already-saved transactions in this period that are NOT in this file (edited or deleted elsewhere, or a different account?).
+  if (existing.length) {
+    const hashes = new Set(txns.map(t => t.dedupe_hash));
+    const imported = existing.filter(e => e.source === 'import' && e.txn_date >= from && e.txn_date <= to);
+    const missing = imported.filter(e => !hashes.has(e.dedupe_hash));
+    const already = txns.filter(t => existing.some(e => e.dedupe_hash === t.dedupe_hash)).length;
+    if (missing.length) add('overlap', 'No conflicts with saved data', 'warn', `${missing.length} transaction(s) already saved for this account in this period are not in this file, e.g. ${missing[0].txn_date} ${fmt(missing[0].amount)} ${missing[0].description?.slice(0, 40) || ''}.`);
+    else add('overlap', 'No double counting', 'pass', `${already} already in Tesoro will be skipped; ${txns.length - already} new.`);
+  } else add('overlap', 'No double counting', 'pass', 'Nothing saved yet for this account in this period — all transactions are new.');
+
+  return finish();
+
+  function finish() {
+    const status = checks.some(c => c.status === 'fail') ? 'fail' : checks.some(c => c.status === 'warn') ? 'warn' : 'pass';
+    return { status, checks, eod, opening, closing, from, to, facts };
+  }
+}
+
+/**
+ * Finds manual entries that may be the same payment as an imported one (same amount, ±2 days, same direction).
+ * Never merges anything — returns pairs to ask the user about.
+ */
+export function possibleDuplicates(all) {
+  const manual = all.filter(t => t.source === 'manual');
+  const imported = all.filter(t => t.source === 'import');
+  const pairs = [];
+  for (const m of manual) {
+    const md = new Date(m.txn_date).getTime();
+    const hit = imported.find(i => i.direction === m.direction && eq(i.amount, m.amount) && Math.abs(new Date(i.txn_date).getTime() - md) <= 2 * 864e5 && !(m.notes || '').includes('[not-duplicate]'));
+    if (hit) pairs.push({ manual: m, imported: hit });
+  }
+  return pairs;
+}
+
+/**
+ * Pairs money moved between your own accounts (e.g. Savings → Current).
+ * out: self-transfer debits; candidates: credits in your other accounts. Accounts with no statement for that date are "not yet loaded", not "missing".
+ */
+export function pairTransfers(outs, credits, coverage) {
+  const used = new Set();
+  const matched = [], unmatched = [], notLoaded = [];
+  for (const o of outs) {
+    const od = new Date(o.txn_date).getTime();
+    const c = credits.find(x => !used.has(x.id) && x.account_id !== o.account_id && eq(x.amount, o.amount) && Math.abs(new Date(x.txn_date).getTime() - od) <= 3 * 864e5);
+    if (c) { used.add(c.id); matched.push([o, c]); continue; }
+    const covered = (coverage || []).some(cv => cv.account_id !== o.account_id && cv.from <= o.txn_date && cv.to >= o.txn_date);
+    (covered ? unmatched : notLoaded).push(o);
+  }
+  return { matched, unmatched, notLoaded };
+}

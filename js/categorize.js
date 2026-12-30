@@ -1,83 +1,148 @@
-// Category list (mirrors seed_categories in schema.sql) and auto-categorisation helpers.
+// Categories, statement-narration parsing and auto-categorisation (v2).
+// kind: expense | income | investment | demat | transfer
+// Only 'expense' counts as household spending. Demat and investments are shown separately.
 
 export const DEFAULT_CATEGORIES = [
-  ['Groceries', 'Home', '🛒', false, 10],
-  ['Rent / Society maintenance', 'Home', '🏠', false, 11],
-  ['Domestic help', 'Home', '🧹', false, 12],
-  ['Household items', 'Home', '🧺', false, 13],
-  ['Electricity & Gas', 'Bills', '💡', false, 20],
-  ['Mobile & Internet', 'Bills', '📶', false, 21],
-  ['DTH & OTT subscriptions', 'Bills', '📺', false, 22],
-  ['Dining & food delivery', 'Lifestyle', '🍽️', false, 30],
-  ['Shopping & clothing', 'Lifestyle', '🛍️', false, 31],
-  ['Personal care', 'Lifestyle', '💇', false, 32],
-  ['Entertainment', 'Lifestyle', '🎬', false, 33],
-  ['Travel & holidays', 'Lifestyle', '✈️', false, 34],
-  ['Gifts & festivals', 'Lifestyle', '🎁', false, 35],
-  ['Donations', 'Lifestyle', '🙏', false, 36],
-  ['Fuel', 'Transport', '⛽', false, 40],
-  ['Cab / Auto / Metro', 'Transport', '🚕', false, 41],
-  ['Vehicle service', 'Transport', '🔧', false, 42],
-  ['School fees & education', 'Kids', '🎓', false, 50],
-  ['School bus & activities', 'Kids', '🚌', false, 51],
-  ['Kids essentials', 'Kids', '🧸', false, 52],
-  ['Doctor & pharmacy', 'Health', '💊', false, 60],
-  ['Insurance premiums', 'Finance', '🛡️', false, 70],
-  ['Loan EMIs', 'Finance', '🏦', false, 71],
-  ['Taxes', 'Finance', '🧾', false, 72],
-  ['Credit card bill payment', 'Transfers', '💳', true, 90],
-  ['Investment / SIP transfer', 'Transfers', '📈', true, 91],
-  ['Self transfer', 'Transfers', '🔁', true, 92],
-  ['Cash withdrawal', 'Transfers', '🏧', true, 93],
-  ['Salary & income', 'Income', '💰', false, 95],
-  ['Refunds & cashback', 'Income', '↩️', false, 96],
-  ['Uncategorised', 'Other', '❓', false, 99],
-].map(([name, group_name, icon, is_transfer, sort_order]) => ({ name, group_name, icon, is_transfer, sort_order }));
-
-// Built-in keyword → category name. User rules (category_rules) always win over these.
-const KEYWORDS = [
-  ['Groceries', ['bigbasket', 'blinkit', 'zepto', 'dmart', 'd mart', 'avenue supermarts', 'jiomart', 'instamart', 'grofers', 'reliance fresh', 'reliance smart', 'more retail', 'natures basket', 'star bazaar', 'swiggy instamart', 'kirana', 'supermarket']],
-  ['Dining & food delivery', ['swiggy', 'zomato', 'eatsure', 'dominos', 'domino', 'mcdonald', 'kfc', 'starbucks', 'burger king', 'pizza', 'restaurant', 'cafe', 'hotel ', 'chaayos', 'haldiram']],
-  ['Fuel', ['petrol', 'fuel', 'hpcl', 'bpcl', 'iocl', 'indian oil', 'hindustan petroleum', 'bharat petroleum', 'filling station', 'service station']],
-  ['Cab / Auto / Metro', ['uber', 'olacabs', 'ola ', 'rapido', 'metro', 'mmrda', 'best ', 'fastag', 'toll']],
-  ['Travel & holidays', ['irctc', 'makemytrip', 'goibibo', 'indigo', 'interglobe', 'air india', 'akasa', 'spicejet', 'cleartrip', 'yatra', 'oyo', 'booking.com', 'airbnb', 'agoda', 'redbus']],
-  ['Shopping & clothing', ['amazon', 'amzn', 'flipkart', 'myntra', 'ajio', 'meesho', 'tata cliq', 'decathlon', 'lifestyle', 'westside', 'pantaloons', 'max fashion', 'shoppers stop', 'croma', 'reliance digital']],
-  ['Personal care', ['nykaa', 'salon', 'spa', 'urban company', 'urbanclap', 'lakme']],
-  ['Electricity & Gas', ['adani electricity', 'tata power', 'bses', 'msedcl', 'mahavitaran', 'best electricity', 'mahanagar gas', 'mgl', 'electricity', 'indane', 'hp gas', 'bharat gas']],
-  ['Mobile & Internet', ['jio', 'airtel', 'vodafone', 'vodafone idea', 'bsnl', 'act fibernet', 'hathway', 'broadband', 'recharge']],
-  ['DTH & OTT subscriptions', ['netflix', 'hotstar', 'disney', 'prime video', 'amazon prime', 'spotify', 'youtube', 'google play', 'sonyliv', 'zee5', 'tata play', 'tatasky', 'dish tv', 'apple.com', 'jiocinema']],
-  ['Doctor & pharmacy', ['pharmacy', 'chemist', 'apollo', '1mg', 'pharmeasy', 'netmeds', 'hospital', 'clinic', 'medplus', 'diagnostic', 'pathology', 'lal path', 'thyrocare']],
-  ['Insurance premiums', ['insurance', 'lic of india', 'licindia', 'policybazaar', 'hdfc life', 'hdfclife', 'icici pru', 'icicipru', 'star health', 'max life', 'tata aig', 'bajaj allianz', 'niva bupa', 'care health']],
-  ['Loan EMIs', ['emi', 'loan', 'home loan', 'bajaj finance']],
-  ['Investment / SIP transfer', ['zerodha', 'groww', 'kuvera', 'coin by', 'mutual fund', ' mf ', 'sip', 'nse clearing', 'indian clearing', 'icici securities', 'hdfc securities', 'religare', 'ppf', 'sukanya', 'nps trust', 'camsonline', 'kfintech', 'bse star']],
-  ['Credit card bill payment', ['credit card', 'creditcard', ' cc ', 'si tad', 'card bill', 'cc payment', 'card payment', 'payment received', 'thank you for your payment', 'autopay credit', 'cred club', 'cred.club']],
-  ['Cash withdrawal', ['atm', 'cash wdl', 'nwd', 'atw', 'cash withdrawal']],
-  ['Entertainment', ['bookmyshow', 'pvr', 'inox', 'cinepolis', 'paytm insider', 'district']],
-  ['Rent / Society maintenance', ['society', 'maintenance', 'rent', 'nobroker', 'mygate', 'nobrokerhood']],
-  ['Taxes', ['income tax', 'incometax', 'tin-nsdl', 'gst', 'property tax', 'mcgm', 'bmc ']],
-  ['School fees & education', ['school', 'fees', 'tuition', 'byju', 'vedantu', 'udemy', 'coursera']],
-  ['Donations', ['donation', 'temple', 'charity', 'giveindia']],
-  ['Salary & income', ['salary', 'sal cr', 'payroll']],
-  ['Refunds & cashback', ['refund', 'cashback', 'reversal', 'rev-']],
-];
+  // Household
+  ['Household help', 'Household', 'expense', 10], ['Electricity & gas', 'Household', 'expense', 11], ['Mobile & internet', 'Household', 'expense', 12],
+  ['Building & society', 'Household', 'expense', 13], ['Home & furniture', 'Household', 'expense', 14], ['Household supplies', 'Household', 'expense', 15],
+  // Food
+  ['Groceries & food supplies', 'Food', 'expense', 20], ['Dining out & delivery', 'Food', 'expense', 21],
+  // Education
+  ['School fees – Mishka', 'Education', 'expense', 30], ['School fees – Siona', 'Education', 'expense', 31], ['Classes & activities', 'Education', 'expense', 32], ['Books & supplies', 'Education', 'expense', 33],
+  // Lifestyle
+  ['Clothes & accessories', 'Lifestyle', 'expense', 40], ['Personal care', 'Lifestyle', 'expense', 41], ['Entertainment', 'Lifestyle', 'expense', 42],
+  ['Gifts given', 'Lifestyle', 'expense', 43], ['Donations', 'Lifestyle', 'expense', 44], ['Subscriptions', 'Lifestyle', 'expense', 45],
+  // Travel
+  ['Travel', 'Travel', 'expense', 50], ['Fuel & local transport', 'Travel', 'expense', 51],
+  // Health & finance
+  ['Health & medical', 'Health', 'expense', 60],
+  ['Insurance premiums', 'Finance', 'expense', 70], ['Taxes', 'Finance', 'expense', 71], ['Loan EMIs', 'Finance', 'expense', 72], ['Bank & demat charges', 'Finance', 'expense', 73],
+  ['Miscellaneous', 'Other', 'expense', 90], ['Uncategorised', 'Other', 'expense', 99],
+  // Income
+  ['Salary', 'Income', 'income', 100], ['Reimbursements', 'Income', 'income', 101], ['Dividends', 'Income', 'income', 102], ['Interest', 'Income', 'income', 103],
+  ['Refunds & cashback', 'Income', 'income', 104], ['Gifts – Mishka', 'Income', 'income', 105], ['Gifts – Siona', 'Income', 'income', 106], ['Other income', 'Income', 'income', 107],
+  // Investments
+  ['Sukanya Samriddhi', 'Investments', 'investment', 110], ['Mutual fund SIP', 'Investments', 'investment', 111], ['Gold', 'Investments', 'investment', 112], ['Other investments', 'Investments', 'investment', 113],
+  // Demat (kept separate)
+  ['Demat – Zerodha', 'Demat', 'demat', 120], ['Demat – HDFC Securities', 'Demat', 'demat', 121], ['Demat – other brokers', 'Demat', 'demat', 122],
+  // Transfers (not spending)
+  ['Credit card bill', 'Transfers', 'transfer', 130], ['Self transfer', 'Transfers', 'transfer', 131], ['Cash withdrawal', 'Transfers', 'transfer', 132], ['Family transfer', 'Transfers', 'transfer', 133],
+].map(([name, group_name, kind, sort_order]) => ({ name, group_name, kind, is_transfer: kind !== 'expense' && kind !== 'income', sort_order, icon: null }));
 
 export function normalize(s) {
   return ' ' + String(s || '').toLowerCase().replace(/[^a-z0-9@.&]+/g, ' ').trim() + ' ';
 }
+const words = s => ' ' + String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim() + ' ';
+const has = (text, w) => words(text).includes(' ' + String(w).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim() + ' ');
 
-/** Returns category id. Order: user rules (longest match first) → built-in keywords → Uncategorised. */
-export function categorize(text, { rules, categories }) {
-  const n = normalize(text);
-  const sorted = [...(rules || [])].sort((a, b) => b.match_text.length - a.match_text.length);
-  for (const r of sorted) {
-    if (n.includes(r.match_text.toLowerCase())) return { category_id: r.category_id, payment_mode: r.payment_mode || null, via: 'rule' };
+/** Splits an Indian bank narration into channel / payee / handle / remark. */
+export function parseNarration(raw) {
+  const n = String(raw || '').replace(/\s+/g, ' ').trim();
+  const U = n.toUpperCase();
+  let m;
+  if (U.startsWith('UPI-')) {
+    const p = n.slice(4).split('-');
+    let i = 0, autopay = false;
+    if (p[0]?.toUpperCase() === 'AUTOPAY') { autopay = true; i = 1; }
+    return { channel: autopay ? 'UPI AUTOPAY' : 'UPI', payee: (p[i] || '').trim(), handle: (p[i + 1] || '').trim(), remark: p.slice(i + 4).join(' ').trim() };
   }
+  if ((m = U.match(/^(NEFT|RTGS) (CR|DR)-[A-Z0-9]+-([^-]+)/))) return { channel: m[1], payee: n.split('-')[2]?.trim() || '', handle: '', remark: n.split('-').slice(3).join(' ') };
+  if (U.startsWith('IMPS-')) { const p = n.split('-'); return { channel: 'IMPS', payee: (p[2] || '').trim(), handle: '', remark: p.slice(3).join(' ') }; }
+  if ((m = n.match(/^IB FUNDS TRANSFER (DR|CR)-(\d+)-(.*)$/i))) return { channel: 'TRANSFER', account: m[2], payee: m[3].trim(), handle: '', remark: '' };
+  if ((m = n.match(/^(\d{11,})\s+(.*)$/))) return { channel: 'ACCOUNT', account: m[1], payee: m[2].trim(), handle: '', remark: '' };
+  if ((m = n.match(/^(\d{11,})-TPT-(.*?)-(.*)$/i))) return { channel: 'TRANSFER', account: m[1], payee: m[3].trim(), handle: '', remark: m[2].trim() };
+  if (/^(NWD|ATW|EAW)-/i.test(n)) return { channel: 'ATM', payee: 'ATM withdrawal', handle: '', remark: '' };
+  if ((m = n.match(/^ACH (C|D)-\s*(.*?)-/i))) return { channel: 'ACH', payee: m[2].trim(), handle: '', remark: '' };
+  if ((m = n.match(/^POS \S+ \S+ \S+ \S+ (.*)$/i))) return { channel: 'CARD', payee: m[1].trim(), handle: '', remark: '' };
+  return { channel: 'OTHER', payee: n, handle: '', remark: '' };
+}
+
+// Built-in rules: [category, [whole words or phrases], { dir, review }]
+const SYSTEM_RULES = [
+  ['Demat – Zerodha', ['zerodha']], ['Demat – HDFC Securities', ['hdfc securities']], ['Demat – other brokers', ['indstocks', 'groww', 'upstox', 'angel one', 'icici securities', 'religare']],
+  ['Mutual fund SIP', ['indian clearing corp', 'iccl', 'bse star', 'camsonline', 'kfintech']],
+  ['Credit card bill', ['ib billpay', 'cc payment', 'credit card payment', 'cred club'], { review: 'CRED can be a card bill or a utility bill — which was this?' }],
+  ['Cash withdrawal', ['nwd', 'atw', 'atm withdrawal', 'cash withdrawal']],
+  ['Taxes', ['cbdt', 'income tax', 'tin nsdl', 'gst payment', 'property tax']],
+  ['Insurance premiums', ['hlic', 'hdfc life', 'cttataaial', 'tata aia', 'bharti axa', 'new india assura', 'tata aig', 'lic of india', 'licindia', 'star health', 'niva bupa', 'care health', 'icici pru', 'max life', 'policybazaar']],
+  ['Electricity & gas', ['adani electricity', 'tatapower', 'tata power', 'billdktatapowercompa', 'mahanagar gas', 'bses', 'msedcl']],
+  ['Mobile & internet', ['jio', 'jio prepaid recharge', 'jio postpaid', 'vodafoneidea', 'vodafone idea', 'airtel', 'act fibernet', 'hathway']],
+  ['Subscriptions', ['google play', 'deeplearning ai', 'stockedge', 'kredent infoedge', 'netflix', 'spotify', 'youtube', 'hotstar', 'prime video', 'e eighteen com', 'apple com']],
+  ['Household help', ['snabbit']],
+  ['Groceries & food supplies', ['blinkit', 'zepto', 'bigbasket', 'dmart', 'jiomart', 'instamart', 'provision', 'super market', 'supermarket', 'egg centre', 'kirana']],
+  ['Dining out & delivery', ['zomato', 'swiggy', 'district dining', 'eatsure', 'dominos', 'starbucks', 'restaurant', 'vegetarian', 'farsan', 'foods', 'food']],
+  ['Health & medical', ['pharmeasy', 'apollo', '1mg', 'netmeds', 'hospital', 'clinic', 'medplus', 'diagnostic', 'chemist', 'pharmacy']],
+  ['Clothes & accessories', ['lenskart', 'myntra', 'ajio', 'meesho', 'westside', 'zara', 'h m']],
+  ['Personal care', ['zoom for men', 'salon', 'nykaa', 'urban company']],
+  ['Home & furniture', ['furniture', 'foam', 'hardware', 'art gallary', 'art gallery']],
+  ['Entertainment', ['funcity', 'bookmyshow', 'pvr', 'inox']],
+  ['Fuel & local transport', ['uber', 'ola', 'rapido', 'petrol', 'hpcl', 'bpcl', 'iocl', 'fastag']],
+  ['Travel', ['makemytrip', 'irctc', 'indigo', 'air india', 'goibibo', 'cleartrip', 'akasa']],
+  ['Bank & demat charges', ['depository charges', 'sms charges', 'annual fee', 'gst on charges']],
+  ['Dividends', [' div ', 'div', 'dividend', 'findiv', 'fnldiv', 'intdiv', 'final div', 'interim div'], { dir: 'credit' }],
+  ['Interest', ['interest paid till', 'int paid', 'interest credit'], { dir: 'credit' }],
+  ['Refunds & cashback', ['refund', 'cashback', 'upiret', 'reversal', 'bavrefund', 'one97 communications'], { dir: 'credit' }],
+  ['Miscellaneous', ['unique identificatio', 'uidai']],
+];
+// UPI notes typed by you or the payee (e.g. "COOKING MAR 2026")
+const REMARK_RULES = [
+  ['Household help', ['cooking', 'cook', 'maid', 'household', 'driver']],
+  ['Groceries & food supplies', ['grocery', 'groceries', 'vegetables', 'milk']],
+  ['Classes & activities', ['football', 'coaching', 'class', 'classes']],
+  ['Health & medical', ['medicine', 'doctor']],
+];
+
+const compact = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+// whole-word match; longer names (7+ letters) also match when the bank squashes words together, e.g. ZERODHABROKINGLIMITED
+const firstHit = (text, list) => list.find(w => has(text, w.trim()) || (compact(w).length >= 7 && compact(text).includes(compact(w))));
+
+/**
+ * categorize(narration, { rules, categories, direction, amount })
+ * → { category_id, via: 'rule'|'system'|'remark'|'none', needs_review, reason, payee }
+ */
+export function categorize(text, ctx) {
+  const { rules = [], categories = [], direction = 'debit' } = ctx;
   const byName = Object.fromEntries(categories.map(c => [c.name, c.id]));
-  for (const [cat, words] of KEYWORDS) {
-    if (!byName[cat]) continue;
-    if (words.some(w => n.includes(w))) return { category_id: byName[cat], payment_mode: null, via: 'keyword' };
+  const id = name => byName[name] ?? null;
+  const p = parseNarration(text);
+  const full = `${text} ${p.account || ''}`;
+  const unc = { category_id: id('Uncategorised'), via: 'none', needs_review: true, payee: p.payee };
+
+  // 0) cash gifts for the girls: a credit whose note names them (e.g. "RAKHI MISHU SIO", "MISHKA BDAY")
+  if (direction === 'credit' && p.remark && !/mishka|siona/i.test(p.payee)) {
+    const mk = /\b(mishka|mishu)\b/i.test(p.remark), sn = /\b(siona|sio)\b/i.test(p.remark);
+    if (mk || sn) return { category_id: id(mk ? 'Gifts – Mishka' : 'Gifts – Siona'), via: 'system', needs_review: mk && sn, reason: mk && sn ? 'Gift for both girls — split between Mishka and Siona?' : null, payee: p.payee };
   }
-  return { category_id: byName['Uncategorised'] || null, payment_mode: null, via: 'none' };
+  // 1) your own rules (payee names, UPI ids, account numbers) win — account numbers first, then longest name
+  const isNum = t => /^\d{8,}$/.test(t.trim());
+  const sorted = [...rules].sort((a, b) => (isNum(b.match_text) - isNum(a.match_text)) || (b.match_text.length - a.match_text.length));
+  for (const r of sorted) {
+    if (has(full, r.match_text) || normalize(full).includes(` ${r.match_text.toLowerCase()} `) || (r.match_text.length >= 8 && normalize(full).includes(r.match_text.toLowerCase()))) {
+      return { category_id: r.category_id, payment_mode: r.payment_mode || null, via: 'rule', needs_review: false, reason: null, payee: p.payee };
+    }
+  }
+  // 2) built-in rules on the payee first, then the whole narration
+  if (direction === 'credit' && id('Refunds & cashback') && /refund|reversal|upiret|cashback/i.test(text)) return { category_id: id('Refunds & cashback'), via: 'system', needs_review: false, reason: null, payee: p.payee };
+  if (direction === 'credit' && id('Dividends') && (p.channel === 'ACH' || /(\bdiv\d*\b|\bdiv\s?\d{2}|findiv|fnldiv|intdiv|dividend)/i.test(text))) return { category_id: id('Dividends'), via: 'system', needs_review: false, reason: null, payee: p.payee };
+  for (const target of [p.payee, full]) {
+    for (const [cat, list, opt = {}] of SYSTEM_RULES) {
+      if (!id(cat)) continue;
+      if (opt.dir && opt.dir !== direction) continue;
+      if (firstHit(target, list)) {
+        if (cat === 'Credit card bill' && has(full, 'cred') && !has(full, 'cred club')) continue;
+        return { category_id: id(cat), via: 'system', needs_review: !!(opt.review && has(full, 'cred')), reason: has(full, 'cred') ? opt.review : null, payee: p.payee };
+      }
+    }
+  }
+  if (/amazon/i.test(compact(full))) return { ...unc, reason: 'Amazon order — what was it?' };
+  // CRED utility payments: some bill paid through CRED — ask which
+  if (has(full, 'cred utility') || has(full, 'cred')) return { ...unc, reason: 'Paid through CRED — which bill was this?' };
+  // 3) the UPI note
+  if (p.remark) for (const [cat, list] of REMARK_RULES) if (id(cat) && firstHit(p.remark, list)) return { category_id: id(cat), via: 'remark', needs_review: true, reason: `Guessed from the note “${p.remark.slice(0, 30)}” — confirm once and it becomes a rule`, payee: p.payee };
+  // 4) can't tell
+  const person = ['UPI', 'IMPS', 'TRANSFER', 'NEFT'].includes(p.channel);
+  return { ...unc, reason: direction === 'credit' ? 'Money received — what was it?' : person ? `Payment to ${p.payee || 'someone'} — what was it for?` : "Couldn't recognise this payee" };
 }
 
 /** Infers payment mode from a statement narration. */
@@ -85,29 +150,20 @@ export function inferMode(text, account) {
   if (account?.type === 'credit_card') return 'credit_card';
   if (account?.type === 'cash') return 'cash';
   const t = String(text || '').toUpperCase();
+  if (/^UPI-AUTOPAY|\bAUTOPAY\b|\bACH D\b|NACH|\bECS\b|\bNET BANKING SI\b|\bSI\b/.test(t)) return 'auto_debit';
   if (/\bUPI\b|UPI[-\/]/.test(t)) return account?.default_upi_mode || 'other_upi';
   if (/\bEMI\b/.test(t)) return 'emi';
-  if (/NACH|\bACH\b|\bECS\b|AUTOPAY|AUTO DEBIT|\bSI[-\/ ]|STANDING INSTR/.test(t)) return 'auto_debit';
-  if (/\bATM\b|CASH WDL|\bNWD\b|\bATW\b/.test(t)) return 'debit_card';
-  if (/\bPOS\b|DEBIT CARD|\bDC\b|VISA|MASTERCARD|RUPAY|ECOM/.test(t)) return 'debit_card';
+  if (/^(NWD|ATW|EAW)-|\bATM\b/.test(t)) return 'debit_card';
+  if (/^POS\b|DEBIT CARD|VISA|MASTERCARD|RUPAY|ECOM/.test(t)) return 'debit_card';
   return 'netbanking';
 }
 
-/** Pulls a readable merchant name out of a bank narration. */
+/** Readable payee name from a narration. */
 export function cleanMerchant(text) {
-  const raw = String(text || '').trim();
-  if (!raw) return '';
-  const noise = new Set(['UPI', 'IMPS', 'NEFT', 'RTGS', 'POS', 'ACH', 'NACH', 'ECS', 'MB', 'IB', 'BIL', 'ONL', 'INB', 'DR', 'CR', 'D', 'C', 'TO', 'BY', 'FROM',
-    'TRANSFER', 'PAYMENT', 'P2A', 'P2M', 'SENT', 'RECEIVED', 'REF', 'VPS', 'IPS', 'MMT', 'NWD', 'ATW', 'EMI', 'ECOM', 'PUR', 'PURCHASE', 'ME', 'DC', 'CC',
-    'INR', 'TP', 'SI', 'TAD', 'AUTOPAY', 'BILLPAY', 'FT', 'TRF', 'OTHER', 'ATM', 'CASH', 'WDL']);
-  const tokens = raw.split(/[\/\-|:*]+/).map(s => s.trim()).filter(Boolean);
-  for (const tok of tokens) {
-    if (tok.includes('@')) continue;                         // UPI handle
-    if (/^[A-Z]{4}0[A-Z0-9]{6}$/i.test(tok)) continue;       // IFSC
-    if (/x{3,}|\d{6,}/i.test(tok)) continue;                // masked card / reference numbers
-    const words = tok.split(/\s+/).filter(w => !noise.has(w.toUpperCase()) && !/^\d+$/.test(w));
-    if (!words.length || !words.join(' ').match(/[a-z]{3,}/i)) continue;
-    return words.join(' ').replace(/\b\w/g, c => c.toUpperCase()).replace(/\B\w+/g, w => w.toLowerCase()).slice(0, 40);
-  }
-  return raw.slice(0, 40);
+  const p = parseNarration(text);
+  let name = p.payee || String(text || '');
+  if (p.channel === 'ACCOUNT' || p.channel === 'OTHER') name = name.replace(/\b\d{6,}\b/g, '').replace(/[\/]+/g, ' ');
+  name = name.replace(/\s{2,}/g, ' ').trim();
+  if (!/[a-z]{3,}/i.test(name)) name = String(text || '').slice(0, 40);
+  return name.toLowerCase().replace(/\b[a-z]/g, c => c.toUpperCase()).slice(0, 40);
 }

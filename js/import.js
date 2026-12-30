@@ -32,6 +32,7 @@ const RX = {
   credit: /deposit|credit|^cr\.?$|cr\.?\s*amount|paid\s*in/i,
   amount: /^amount|amount\s*\(|^amt|transaction\s*amount|inr$/i,
   drcr: /dr\s*\/\s*cr|cr\s*\/\s*dr|debit\s*\/\s*credit|^type$|^dr\/cr$/i,
+  balance: /closing\s*balance|^balance|balance\s*\(|running\s*balance/i,
 };
 
 /** Finds the header row: first row in the top 60 that has a date column and an amount-like column. */
@@ -62,7 +63,8 @@ export function guessMapping(header) {
   const amount = find(RX.amount, /withdrawal|deposit|debit|credit/i);
   const description = find(RX.description);
   const split = debit >= 0 && credit >= 0;
-  return { date, description, mode: split ? 'split' : 'single', debit: split ? debit : -1, credit: split ? credit : -1, amount: split ? -1 : (amount >= 0 ? amount : debit), drcr, positiveIs: null };
+  const balance = find(RX.balance);
+  return { date, description, mode: split ? 'split' : 'single', debit: split ? debit : -1, credit: split ? credit : -1, amount: split ? -1 : (amount >= 0 ? amount : debit), drcr, balance, positiveIs: null };
 }
 
 const pad = n => String(n).padStart(2, '0');
@@ -117,12 +119,19 @@ export async function buildTransactions(rows, headerIdx, map, opts) {
   const { account } = opts;
   const positiveIs = map.positiveIs || (account.type === 'credit_card' ? 'debit' : 'credit');
   const out = [];
+  const meta = [];        // per transaction: { row, balance } — used by the reconciliation checks
+  const skippedRows = []; // every row we did not turn into a transaction, with the reason
   const seen = {};
   let skipped = 0;
+  const balCol = map.balance ?? -1;
+  const isDecor = r => r.every(c => c === '' || /^[*\-=_\s]+$/.test(String(c)));
   for (let i = headerIdx + 1; i < rows.length; i++) {
     const r = rows[i];
     const date = parseDate(r[map.date]);
-    if (!date) { if (r.some(c => c !== '')) skipped++; continue; }
+    if (!date) {
+      if (r.some(c => c !== '')) { skipped++; skippedRows.push({ row: i, reason: isDecor(r) ? 'separator' : 'no date', cells: r }); }
+      continue;
+    }
     let amt = null, direction = null;
     if (map.mode === 'split') {
       const d = parseAmount(r[map.debit]);
@@ -140,9 +149,9 @@ export async function buildTransactions(rows, headerIdx, map, opts) {
         else direction = positiveIs;
       }
     }
-    if (!amt) { skipped++; continue; }
+    if (!amt) { skipped++; skippedRows.push({ row: i, reason: 'date but no amount', cells: r }); continue; }
     const description = String(r[map.description] ?? '').replace(/\s+/g, ' ').trim();
-    const cat = categorize(description, opts);
+    const cat = categorize(description, { ...opts, direction, amount: amt });
     const key = `${account.id}|${date}|${amt}|${direction}|${description.toLowerCase()}`;
     seen[key] = (seen[key] || 0) + 1;
     out.push({
@@ -154,11 +163,23 @@ export async function buildTransactions(rows, headerIdx, map, opts) {
       description,
       merchant: cleanMerchant(description),
       category_id: cat.category_id,
+      needs_review: !!cat.needs_review,
+      review_reason: cat.reason || null,
       payment_mode: cat.payment_mode || inferMode(description, account),
       visibility: opts.visibility || 'private',
       source: 'import',
       dedupe_hash: await sha256(key + '|' + seen[key]),
     });
+    const b = balCol >= 0 ? parseAmount(r[balCol]) : null;
+    meta.push({ row: i, balance: b ? (b.hint === 'neg' || b.hint === 'debit' ? -b.value : b.value) : (balCol >= 0 && (r[balCol] === 0 || r[balCol] === '0' || r[balCol] === '0.00') ? 0 : null) });
   }
-  return { txns: out, skipped };
+  // Salary sanity check: a "Salary" credit far from the usual amount may be a bonus or reimbursement
+  const salId = opts.categories.find(c => c.name === 'Salary')?.id;
+  const sal = out.filter(t => t.category_id === salId && t.direction === 'credit');
+  if (sal.length >= 3) {
+    const sorted = sal.map(t => t.amount).sort((a, b) => a - b);
+    const med = sorted[Math.floor(sorted.length / 2)];
+    sal.forEach(t => { if (Math.abs(t.amount - med) > med * 0.15) { t.needs_review = true; t.review_reason = `Usual salary is about ₹${Math.round(med).toLocaleString('en-IN')} — salary, bonus or reimbursement?`; } });
+  }
+  return { txns: out, skipped, meta, skippedRows };
 }

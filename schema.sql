@@ -12,7 +12,7 @@ create type txn_visibility as enum ('private', 'shared');
 create type account_type  as enum ('bank', 'credit_card', 'cash', 'wallet');
 create type asset_type    as enum (
   'stock', 'mutual_fund', 'fd', 'ppf', 'epf', 'nps', 'ssy',
-  'gold', 'real_estate', 'other'
+  'gold', 'real_estate', 'other', 'cash', 'insurance'
 );
 
 -- ---------- Household & members ----------
@@ -51,6 +51,7 @@ create table categories (
   -- transfers (card bill payment, money moved to investments) are excluded
   -- from spend totals so nothing is double counted
   is_transfer  boolean not null default false,
+  kind         text not null default 'expense' check (kind in ('expense', 'income', 'investment', 'demat', 'transfer')),
   sort_order   int not null default 100,
   unique (household_id, name)
 );
@@ -97,6 +98,9 @@ create table transactions (
   source          text not null default 'manual' check (source in ('manual', 'import')),
   import_batch_id uuid references import_batches(id) on delete cascade,
   dedupe_hash     text,                    -- date|amount|narration hash; blocks re-imports
+  needs_review    boolean not null default false,  -- Tesoro wasn't sure; shows in the Review inbox
+  review_reason   text,
+  tags            text[] not null default '{}',     -- free-form labels, e.g. {goa2026,mishka}
   notes           text,
   created_at      timestamptz not null default now(),
   updated_at      timestamptz not null default now(),
@@ -104,6 +108,7 @@ create table transactions (
 );
 create index on transactions (household_id, txn_date desc);
 create index on transactions (owner_id, txn_date desc);
+create index on transactions using gin (tags);
 
 -- Auto-categorisation rules ("narration contains SWIGGY → Dining"),
 -- created automatically when a user re-categorises an imported row
@@ -145,6 +150,13 @@ create table holdings (
   maturity_date   date,
   source          text not null default 'manual' check (source in ('manual', 'import')),
   notes           text,
+  -- insurance only: term / health / life / ulip
+  policy_type       text check (policy_type in ('term', 'health', 'life', 'ulip', 'other')),
+  cover_amount      numeric(14,2),
+  premium_amount    numeric(14,2),
+  premium_frequency text check (premium_frequency in ('monthly', 'quarterly', 'half_yearly', 'yearly', 'single')),
+  next_premium_due  date,
+  tags            text[] not null default '{}',
   created_at      timestamptz not null default now(),
   updated_at      timestamptz not null default now()
 );
@@ -167,38 +179,53 @@ create trigger trg_holding_touch before update on holdings     for each row exec
 -- ---------- Standard category checklist ----------
 create or replace function seed_categories(hid uuid) returns void
 language sql security definer set search_path = public as $$
-  insert into categories (household_id, name, group_name, icon, is_transfer, sort_order) values
-    (hid, 'Groceries',                'Home',          '🛒', false, 10),
-    (hid, 'Rent / Society maintenance','Home',         '🏠', false, 11),
-    (hid, 'Electricity & Gas',        'Bills',         '💡', false, 20),
-    (hid, 'Mobile & Internet',        'Bills',         '📶', false, 21),
-    (hid, 'DTH & OTT subscriptions',  'Bills',         '📺', false, 22),
-    (hid, 'Domestic help',            'Home',          '🧹', false, 12),
-    (hid, 'Household items',          'Home',          '🧺', false, 13),
-    (hid, 'Dining & food delivery',   'Lifestyle',     '🍽️', false, 30),
-    (hid, 'Shopping & clothing',      'Lifestyle',     '🛍️', false, 31),
-    (hid, 'Personal care',            'Lifestyle',     '💇', false, 32),
-    (hid, 'Entertainment',            'Lifestyle',     '🎬', false, 33),
-    (hid, 'Fuel',                     'Transport',     '⛽', false, 40),
-    (hid, 'Cab / Auto / Metro',       'Transport',     '🚕', false, 41),
-    (hid, 'Vehicle service',          'Transport',     '🔧', false, 42),
-    (hid, 'School fees & education',  'Kids',          '🎓', false, 50),
-    (hid, 'School bus & activities',  'Kids',          '🚌', false, 51),
-    (hid, 'Kids essentials',          'Kids',          '🧸', false, 52),
-    (hid, 'Doctor & pharmacy',        'Health',        '💊', false, 60),
-    (hid, 'Insurance premiums',       'Finance',       '🛡️', false, 70),
-    (hid, 'Loan EMIs',                'Finance',       '🏦', false, 71),
-    (hid, 'Taxes',                    'Finance',       '🧾', false, 72),
-    (hid, 'Travel & holidays',        'Lifestyle',     '✈️', false, 34),
-    (hid, 'Gifts & festivals',        'Lifestyle',     '🎁', false, 35),
-    (hid, 'Donations',                'Lifestyle',     '🙏', false, 36),
-    (hid, 'Credit card bill payment', 'Transfers',     '💳', true,  90),
-    (hid, 'Investment / SIP transfer','Transfers',     '📈', true,  91),
-    (hid, 'Self transfer',            'Transfers',     '🔁', true,  92),
-    (hid, 'Cash withdrawal',          'Transfers',     '🏧', true,  93),
-    (hid, 'Salary & income',          'Income',        '💰', false, 95),
-    (hid, 'Refunds & cashback',       'Income',        '↩️', false, 96),
-    (hid, 'Uncategorised',            'Other',         '❓', false, 99)
+  insert into categories (household_id, name, group_name, kind, is_transfer, sort_order) values
+    (hid, 'Household help', 'Household', 'expense', false, 10),
+    (hid, 'Electricity & gas', 'Household', 'expense', false, 11),
+    (hid, 'Mobile & internet', 'Household', 'expense', false, 12),
+    (hid, 'Building & society', 'Household', 'expense', false, 13),
+    (hid, 'Home & furniture', 'Household', 'expense', false, 14),
+    (hid, 'Household supplies', 'Household', 'expense', false, 15),
+    (hid, 'Groceries & food supplies', 'Food', 'expense', false, 20),
+    (hid, 'Dining out & delivery', 'Food', 'expense', false, 21),
+    (hid, 'School fees – Mishka', 'Education', 'expense', false, 30),
+    (hid, 'School fees – Siona', 'Education', 'expense', false, 31),
+    (hid, 'Classes & activities', 'Education', 'expense', false, 32),
+    (hid, 'Books & supplies', 'Education', 'expense', false, 33),
+    (hid, 'Clothes & accessories', 'Lifestyle', 'expense', false, 40),
+    (hid, 'Personal care', 'Lifestyle', 'expense', false, 41),
+    (hid, 'Entertainment', 'Lifestyle', 'expense', false, 42),
+    (hid, 'Gifts given', 'Lifestyle', 'expense', false, 43),
+    (hid, 'Donations', 'Lifestyle', 'expense', false, 44),
+    (hid, 'Subscriptions', 'Lifestyle', 'expense', false, 45),
+    (hid, 'Travel', 'Travel', 'expense', false, 50),
+    (hid, 'Fuel & local transport', 'Travel', 'expense', false, 51),
+    (hid, 'Health & medical', 'Health', 'expense', false, 60),
+    (hid, 'Insurance premiums', 'Finance', 'expense', false, 70),
+    (hid, 'Taxes', 'Finance', 'expense', false, 71),
+    (hid, 'Loan EMIs', 'Finance', 'expense', false, 72),
+    (hid, 'Bank & demat charges', 'Finance', 'expense', false, 73),
+    (hid, 'Miscellaneous', 'Other', 'expense', false, 90),
+    (hid, 'Uncategorised', 'Other', 'expense', false, 99),
+    (hid, 'Salary', 'Income', 'income', false, 100),
+    (hid, 'Reimbursements', 'Income', 'income', false, 101),
+    (hid, 'Dividends', 'Income', 'income', false, 102),
+    (hid, 'Interest', 'Income', 'income', false, 103),
+    (hid, 'Refunds & cashback', 'Income', 'income', false, 104),
+    (hid, 'Gifts – Mishka', 'Income', 'income', false, 105),
+    (hid, 'Gifts – Siona', 'Income', 'income', false, 106),
+    (hid, 'Other income', 'Income', 'income', false, 107),
+    (hid, 'Sukanya Samriddhi', 'Investments', 'investment', true, 110),
+    (hid, 'Mutual fund SIP', 'Investments', 'investment', true, 111),
+    (hid, 'Gold', 'Investments', 'investment', true, 112),
+    (hid, 'Other investments', 'Investments', 'investment', true, 113),
+    (hid, 'Demat – Zerodha', 'Demat', 'demat', true, 120),
+    (hid, 'Demat – HDFC Securities', 'Demat', 'demat', true, 121),
+    (hid, 'Demat – other brokers', 'Demat', 'demat', true, 122),
+    (hid, 'Credit card bill', 'Transfers', 'transfer', true, 130),
+    (hid, 'Self transfer', 'Transfers', 'transfer', true, 131),
+    (hid, 'Cash withdrawal', 'Transfers', 'transfer', true, 132),
+    (hid, 'Family transfer', 'Transfers', 'transfer', true, 133)
   on conflict (household_id, name) do nothing;
 $$;
 
@@ -297,10 +324,75 @@ create policy val_all on holding_valuations for all
   using (exists (select 1 from holdings h where h.id = holding_id and is_member(h.household_id)))
   with check (exists (select 1 from holdings h where h.id = holding_id and is_member(h.household_id)));
 
+
+-- ---------- Reconciliation, notifications, investment ledgers ----------
+alter table import_batches add column if not exists status text not null default 'pass';
+alter table import_batches add column if not exists checks jsonb;
+alter table import_batches add column if not exists period_from date;
+alter table import_batches add column if not exists period_to date;
+alter table import_batches add column if not exists opening_balance numeric(14,2);
+alter table import_batches add column if not exists closing_balance numeric(14,2);
+
+-- end-of-day balance printed on statements; every new statement must agree with these
+create table account_balances (
+  account_id   uuid not null references accounts(id) on delete cascade,
+  household_id uuid not null references households(id) on delete cascade,
+  owner_id     uuid not null default auth.uid() references auth.users(id),
+  balance_date date not null,
+  balance      numeric(14,2) not null,
+  batch_id     uuid references import_batches(id) on delete set null,
+  primary key (account_id, balance_date)
+);
+alter table account_balances enable row level security;
+drop policy if exists bal_read on account_balances;
+drop policy if exists bal_write on account_balances;
+create policy bal_read  on account_balances for select using (is_member(household_id));
+create policy bal_write on account_balances for all using (owner_id = auth.uid()) with check (owner_id = auth.uid() and is_member(household_id));
+
+-- things that need your attention (reconciliation gaps, SSY interest, duplicates, premiums …)
+create table notifications (
+  id           uuid primary key default gen_random_uuid(),
+  household_id uuid not null references households(id) on delete cascade,
+  owner_id     uuid not null default auth.uid() references auth.users(id),
+  kind         text not null,
+  severity     text not null check (severity in ('fail', 'warn', 'question', 'info')),
+  title        text not null,
+  body         text,
+  ref          jsonb,
+  fingerprint  text not null,
+  status       text not null default 'open' check (status in ('open', 'resolved')),
+  created_at   timestamptz not null default now(),
+  resolved_at  timestamptz,
+  unique (owner_id, fingerprint)
+);
+alter table notifications enable row level security;
+drop policy if exists notif_own on notifications;
+create policy notif_own on notifications for all using (owner_id = auth.uid()) with check (owner_id = auth.uid() and is_member(household_id));
+
+-- money in/out of an investment account (SSY deposits & interest, MF units …)
+create table holding_txns (
+  id           uuid primary key default gen_random_uuid(),
+  holding_id   uuid not null references holdings(id) on delete cascade,
+  household_id uuid not null references households(id) on delete cascade,
+  txn_date     date not null,
+  kind         text not null check (kind in ('opening', 'deposit', 'interest', 'withdrawal', 'buy', 'sell', 'dividend', 'charge')),
+  amount       numeric(14,2) not null,
+  description  text,
+  source       text not null default 'import',
+  batch_id     uuid references import_batches(id) on delete set null,
+  dedupe_hash  text,
+  created_at   timestamptz not null default now(),
+  unique (holding_id, dedupe_hash)
+);
+alter table holding_txns enable row level security;
+drop policy if exists htx_all on holding_txns;
+create policy htx_all on holding_txns for all using (is_member(household_id)) with check (is_member(household_id));
+alter table holdings add column if not exists opened_on date;
+
 -- ---------- Reporting view (respects RLS of the caller) ----------
 create view v_spend with (security_invoker = on) as
 select t.*, c.name as category_name, c.group_name, c.icon,
        date_trunc('month', t.txn_date)::date as month
 from transactions t
 left join categories c on c.id = t.category_id
-where t.direction = 'debit' and coalesce(c.is_transfer, false) = false;
+where t.direction = 'debit' and coalesce(c.kind, 'expense') = 'expense';

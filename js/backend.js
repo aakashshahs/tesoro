@@ -3,6 +3,7 @@
 import { CONFIG } from './config.js';
 import { DEFAULT_CATEGORIES } from './categorize.js';
 
+export const AUTH_PROVIDERS = CONFIG.AUTH_PROVIDERS || [];
 export const isDemo = !CONFIG.SUPABASE_URL || !CONFIG.SUPABASE_ANON_KEY;
 
 const friendly = (e) => {
@@ -10,12 +11,37 @@ const friendly = (e) => {
   if (/row-level security/i.test(m)) return new Error('You do not have permission to do that.');
   if (/Invalid login/i.test(m)) return new Error('Wrong email or password.');
   if (/Email not confirmed/i.test(m)) return new Error('Please confirm your email first — check your inbox.');
+  if (/provider is not enabled|Unsupported provider/i.test(m)) return new Error('That sign-in option is not switched on in Supabase yet.');
+  if (/manual linking is disabled/i.test(m)) return new Error('Turn on "Allow manual linking" in Supabase → Authentication → Sign In / Providers.');
+  if (/identity is already linked/i.test(m)) return new Error('That Google/Microsoft account is already linked to another Tesoro login.');
   return new Error(m);
 };
 
 class SupabaseBackend {
   constructor() {
-    this.sb = window.supabase.createClient(CONFIG.SUPABASE_URL, CONFIG.SUPABASE_ANON_KEY);
+    this.sb = window.supabase.createClient(CONFIG.SUPABASE_URL, CONFIG.SUPABASE_ANON_KEY, {
+      auth: { flowType: 'pkce', detectSessionInUrl: true, persistSession: true, autoRefreshToken: true },
+    });
+  }
+  get redirectTo() { return location.origin + location.pathname; }
+  /** Google / Microsoft (azure) / Apple sign-in. Leaves the page and comes back signed in. */
+  async oauth(provider) {
+    const { error } = await this.sb.auth.signInWithOAuth({ provider, options: { redirectTo: this.redirectTo, scopes: provider === 'azure' ? 'email' : undefined } });
+    if (error) throw friendly(error);
+  }
+  async identities() {
+    const { data, error } = await this.sb.auth.getUserIdentities();
+    if (error) throw friendly(error);
+    return data?.identities || [];
+  }
+  /** Attach another sign-in method to the current account (needs "Manual linking" switched on in Supabase). */
+  async linkIdentity(provider) {
+    const { error } = await this.sb.auth.linkIdentity({ provider, options: { redirectTo: this.redirectTo, scopes: provider === 'azure' ? 'email' : undefined } });
+    if (error) throw friendly(error);
+  }
+  async unlinkIdentity(identity) {
+    const { error } = await this.sb.auth.unlinkIdentity(identity);
+    if (error) throw friendly(error);
   }
   async session() {
     const { data } = await this.sb.auth.getSession();
@@ -118,6 +144,10 @@ class DemoBackend {
     return { needsConfirm: false };
   }
   async signOut() { this.db.current = null; this.save(); this.emit(); }
+  async oauth(provider) { return this.signIn('me@demo', '', true); }
+  async identities() { const u = this.db.users.find(x => x.id === this.db.current); return [{ provider: 'email', identity_id: 'demo', identity_data: { email: u?.email } }]; }
+  async linkIdentity() { throw new Error('Linking Google/Microsoft works once the app is connected to Supabase.'); }
+  async unlinkIdentity() { throw new Error('Not available in demo mode.'); }
   switchUser(email) { const u = this.db.users.find(x => x.email === email); if (u) { this.db.current = u.id; this.save(); this.emit(); } }
 
   tbl(n) { return (this.db.t[n] ||= []); }
@@ -126,7 +156,7 @@ class DemoBackend {
     if (table === 'household_members') return this.isMember(r.household_id);
     if (table === 'households') return this.isMember(r.id);
     if (table === 'transactions') return r.owner_id === this.me || (r.visibility === 'shared' && this.isMember(r.household_id));
-    if (table === 'import_batches') return r.owner_id === this.me;
+    if (table === 'import_batches' || table === 'notifications') return r.owner_id === this.me;
     if (table === 'budgets') return this.isMember(r.household_id) && (!r.owner_id || r.owner_id === this.me);
     if (table === 'holding_valuations') { const h = this.tbl('holdings').find(x => x.id === r.holding_id); return h && this.isMember(h.household_id); }
     if (table === 'household_members' || r.household_id) return this.isMember(r.household_id);
@@ -134,7 +164,7 @@ class DemoBackend {
   }
   canWrite(table, r) {
     if (table === 'transactions') return r.owner_id === this.me || (r.visibility === 'shared' && this.isMember(r.household_id));
-    if (table === 'accounts' || table === 'import_batches') return r.owner_id === this.me;
+    if (['accounts', 'import_batches', 'notifications', 'account_balances'].includes(table)) return r.owner_id === this.me;
     return this.canRead(table, r);
   }
   async select(table, q = {}) {
@@ -148,7 +178,8 @@ class DemoBackend {
   defaults(table, r) {
     const now = new Date().toISOString();
     const base = { id: uid(), created_at: now, ...r };
-    if (['transactions', 'accounts', 'import_batches'].includes(table)) base.owner_id ??= this.me;
+    if (['transactions', 'accounts', 'import_batches', 'notifications', 'account_balances'].includes(table)) base.owner_id ??= this.me;
+    if (table === 'notifications') { base.status ??= 'open'; }
     if (table === 'transactions') { base.visibility ??= 'private'; base.direction ??= 'debit'; base.source ??= 'manual'; base.updated_at = now; }
     if (table === 'holdings') { base.created_by ??= this.me; base.updated_at = now; base.source ??= 'manual'; }
     return base;
@@ -258,26 +289,33 @@ function seedDemo(db) {
     const y = base.getFullYear(), m = base.getMonth();
     const lastDay = mOff === 0 ? today.getDate() : new Date(y, m + 1, 0).getDate();
     const day = dd => `${y}-${String(m + 1).padStart(2, '0')}-${String(Math.min(dd, lastDay)).padStart(2, '0')}`;
-    add(me.id, day(1), 12500, 'Rent / Society maintenance', 'netbanking', A(me.id, 'HDFC Savings'), 'Society Maintenance', 'shared');
-    add(me.id, day(3), 649, 'DTH & OTT subscriptions', 'credit_card', A(me.id, 'HDFC Credit Card'), 'Netflix', 'shared');
-    add(me.id, day(5), 999, 'Mobile & Internet', 'auto_debit', A(me.id, 'HDFC Savings'), 'Airtel Broadband', 'shared');
-    add(wife.id, day(6), 3500, 'Domestic help', 'cash', A(wife.id, 'Cash'), 'Maid salary', 'shared');
-    add(me.id, day(10), 2800 + rnd() * 900, 'Electricity & Gas', 'gpay', A(me.id, 'HDFC Savings'), 'Adani Electricity', 'shared');
+    add(me.id, day(1), 12500, 'Building & society', 'netbanking', A(me.id, 'HDFC Savings'), 'Society Maintenance', 'shared');
+    add(me.id, day(3), 649, 'Subscriptions', 'credit_card', A(me.id, 'HDFC Credit Card'), 'Netflix', 'shared');
+    add(me.id, day(5), 999, 'Mobile & internet', 'auto_debit', A(me.id, 'HDFC Savings'), 'Airtel Broadband', 'shared');
+    add(wife.id, day(6), 3500, 'Household help', 'cash', A(wife.id, 'Cash'), 'Maid salary', 'shared');
+    add(me.id, day(10), 2800 + rnd() * 900, 'Electricity & gas', 'gpay', A(me.id, 'HDFC Savings'), 'Adani Electricity', 'shared');
     add(me.id, day(7), 21500, 'Loan EMIs', 'emi', A(me.id, 'ICICI Savings'), 'Car loan EMI', 'private');
-    add(me.id, day(12), 1800, 'School bus & activities', 'gpay', A(me.id, 'HDFC Savings'), 'School bus', 'shared');
-    for (let k = 0; k < 9; k++) add(pick([me.id, wife.id]), day(1 + Math.floor(rnd() * 28)), 300 + rnd() * 2200, 'Groceries', pick(['gpay', 'other_upi', 'credit_card']), null, pick(['Blinkit', 'Zepto', 'DMart', 'BigBasket']), 'shared');
-    for (let k = 0; k < 6; k++) add(pick([me.id, wife.id]), day(1 + Math.floor(rnd() * 28)), 250 + rnd() * 900, 'Dining & food delivery', pick(['gpay', 'credit_card']), null, pick(['Swiggy', 'Zomato', 'Starbucks']), pick(['shared', 'private']));
-    for (let k = 0; k < 3; k++) add(me.id, day(1 + Math.floor(rnd() * 28)), 1500 + rnd() * 1500, 'Fuel', 'credit_card', A(me.id, 'Axis Credit Card'), 'HPCL Petrol', 'shared');
-    for (let k = 0; k < 4; k++) add(pick([me.id, wife.id]), day(1 + Math.floor(rnd() * 28)), 150 + rnd() * 400, 'Cab / Auto / Metro', pick(['cash', 'gpay']), null, pick(['Uber', 'Auto', 'Rapido']));
-    add(wife.id, day(15 + Math.floor(rnd() * 10)), 1500 + rnd() * 4000, 'Shopping & clothing', 'credit_card', null, pick(['Myntra', 'Amazon', 'Westside']), 'private');
-    add(wife.id, day(18), 600 + rnd() * 1500, 'Doctor & pharmacy', 'other_upi', A(wife.id, 'ICICI Savings'), 'Apollo Pharmacy', 'shared');
-    if (m % 3 === 0) add(me.id, day(20), 42000, 'School fees & education', 'netbanking', A(me.id, 'HDFC Savings'), 'School fees Q', 'shared');
-    add(me.id, day(25), 250 + rnd() * 600, pick(['Entertainment', 'Personal care', 'Kids essentials', 'Uncategorised']), 'cash', A(me.id, 'Cash'), pick(['BookMyShow', 'Salon', 'Toys', 'Unknown POS 4411']));
+    add(me.id, day(12), 1800, 'Classes & activities', 'gpay', A(me.id, 'HDFC Savings'), 'School bus', 'shared');
+    for (let k = 0; k < 9; k++) add(pick([me.id, wife.id]), day(1 + Math.floor(rnd() * 28)), 300 + rnd() * 2200, 'Groceries & food supplies', pick(['gpay', 'other_upi', 'credit_card']), null, pick(['Blinkit', 'Zepto', 'DMart', 'BigBasket']), 'shared');
+    for (let k = 0; k < 6; k++) add(pick([me.id, wife.id]), day(1 + Math.floor(rnd() * 28)), 250 + rnd() * 900, 'Dining out & delivery', pick(['gpay', 'credit_card']), null, pick(['Swiggy', 'Zomato', 'Starbucks']), pick(['shared', 'private']));
+    for (let k = 0; k < 3; k++) add(me.id, day(1 + Math.floor(rnd() * 28)), 1500 + rnd() * 1500, 'Fuel & local transport', 'credit_card', A(me.id, 'Axis Credit Card'), 'HPCL Petrol', 'shared');
+    for (let k = 0; k < 4; k++) add(pick([me.id, wife.id]), day(1 + Math.floor(rnd() * 28)), 150 + rnd() * 400, 'Fuel & local transport', pick(['cash', 'gpay']), null, pick(['Uber', 'Auto', 'Rapido']));
+    add(wife.id, day(15 + Math.floor(rnd() * 10)), 1500 + rnd() * 4000, 'Clothes & accessories', 'credit_card', null, pick(['Myntra', 'Amazon', 'Westside']), 'private');
+    add(wife.id, day(18), 600 + rnd() * 1500, 'Health & medical', 'other_upi', A(wife.id, 'ICICI Savings'), 'Apollo Pharmacy', 'shared');
+    if (m % 3 === 0) add(me.id, day(20), 42000, 'School fees – Mishka', 'netbanking', A(me.id, 'HDFC Savings'), 'School fees Q', 'shared');
+    add(me.id, day(10), 25000, 'Mutual fund SIP', 'auto_debit', A(me.id, 'HDFC Savings'), 'Indian Clearing Corp');
+    add(me.id, day(1), 12500, 'Sukanya Samriddhi', 'auto_debit', A(me.id, 'HDFC Savings'), 'SSY – Mishka');
+    add(me.id, day(5), 12500, 'Sukanya Samriddhi', 'auto_debit', A(me.id, 'HDFC Savings'), 'SSY – Siona');
+    add(me.id, day(8), 40000 + Math.round(rnd() * 60000), 'Demat – Zerodha', 'gpay', A(me.id, 'HDFC Savings'), 'Zerodha Broking');
+    add(me.id, day(15), 15000, 'Self transfer', 'netbanking', A(me.id, 'HDFC Savings'), 'To HDFC Current');
+    add(me.id, day(25), 250 + rnd() * 600, pick(['Entertainment', 'Personal care', 'Classes & activities', 'Uncategorised']), 'cash', A(me.id, 'Cash'), pick(['BookMyShow', 'Salon', 'Toys', 'Unknown POS 4411']));
   }
+  // a few items waiting for review, like a real import
+  tx.slice(-3).forEach(x => { x.category_id = cat('Uncategorised'); x.needs_review = true; x.review_reason = `Payment to ${x.merchant} — what was it for?`; x.source = 'import'; });
   t.transactions = tx;
   t.budgets = [
-    { id: uid(), household_id: hid, owner_id: null, category_id: cat('Groceries'), monthly_amount: 12000, alert_pct: 80 },
-    { id: uid(), household_id: hid, owner_id: null, category_id: cat('Dining & food delivery'), monthly_amount: 3000, alert_pct: 80 },
+    { id: uid(), household_id: hid, owner_id: null, category_id: cat('Groceries & food supplies'), monthly_amount: 12000, alert_pct: 80 },
+    { id: uid(), household_id: hid, owner_id: null, category_id: cat('Dining out & delivery'), monthly_amount: 3000, alert_pct: 80 },
     { id: uid(), household_id: hid, owner_id: null, category_id: null, monthly_amount: 60000, alert_pct: 90 },
   ];
   const h = (holder, asset_type, platform, name, invested, current, extra = {}) => ({
@@ -296,6 +334,9 @@ function seedDemo(db) {
     h('Daughter 2', 'ssy', 'Bank', 'Sukanya Samriddhi – Daughter 2', 50000, 53600),
     h('Wife', 'fd', 'SBI', 'SBI FD 7.1%', 200000, 214000, { maturity_date: `${today.getFullYear() + 1}-06-30` }),
     h('Me', 'gold', 'Physical', 'Gold jewellery (approx.)', 300000, 420000),
+    h('Me', 'cash', 'HDFC Bank', 'HDFC Savings balance', null, 185000),
+    h('Me', 'insurance', 'HDFC Life', 'Click 2 Protect (term)', null, null, { policy_type: 'term', cover_amount: 15000000, premium_amount: 18500, premium_frequency: 'yearly', next_premium_due: new Date(today.getTime() + 12 * 864e5).toISOString().slice(0, 10) }),
+    h('Wife', 'insurance', 'Star Health', 'Family floater', null, null, { policy_type: 'health', cover_amount: 1000000, premium_amount: 24000, premium_frequency: 'yearly', next_premium_due: `${today.getFullYear() + 1}-04-15` }),
   ];
   t.holding_valuations = [];
 }
