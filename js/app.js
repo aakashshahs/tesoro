@@ -1109,18 +1109,8 @@ async function refreshBadge() {
 
 // ------------------------------------------------------------------ STATEMENTS FOLDER (read locally, never uploaded)
 const folderMap = () => { try { return JSON.parse(store('folderMap') || '{}'); } catch { return {}; } };
-function guessAccountFor(folder) {
-  const f = folder.toLowerCase();
-  const mine = S.accounts.filter(a => a.owner_id === me() && a.type !== 'cash');
-  const byName = mine.filter(a => a.name.toLowerCase() === f);
-  if (byName.length === 1) return byName[0];
-  const inst = INSTITUTIONS.find(i => f.startsWith(i.toLowerCase().split(' ')[0]));
-  if (!inst) return null;
-  const wantCard = /card/.test(f);
-  const hits = mine.filter(a => a.institution === inst && (wantCard ? a.type === 'credit_card' : a.type === 'bank'));
-  return hits.length === 1 ? hits[0] : null;
-}
-const accountForFolder = folder => acct(folderMap()[folder]) || guessAccountFor(folder);
+// Only an account YOU picked for the folder is used — never a guess from the folder name.
+const accountForFolder = folder => acct(folderMap()[folder]) || null;
 
 async function syncFolder({ interactive = false } = {}) {
   if (!folderSupported()) { if (interactive) toast('Open Tesoro in Chrome or Edge on your laptop to use the folder.', true); return null; }
@@ -1213,11 +1203,11 @@ async function loadFolderCard(main) {
   const map = folderMap();
   let subs = [];
   if (ok) { try { subs = (await scan(root)).map(x => x.folder).filter(f => !PENDING_FOLDERS.includes(f)); } catch { subs = []; } }
-  subs = [...new Set([...STATEMENT_FOLDERS, ...subs])];
+  { const seen = new Set(); subs = subs.filter(f => { const k = f.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; }); }
   const mine = S.accounts.filter(a => a.owner_id === me() && a.type !== 'cash');
   box.innerHTML = `<div class="row" style="cursor:default;padding:0 0 12px">${tile('folder', '--c-teal', 'sm')}<div class="mid"><span class="t1">${esc(root.name)}</span><span class="t2">${ok ? `Ready${last ? ' · last synced ' + esc(new Date(last).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })) : ''}` : 'Needs permission — tap Sync now'}</span></div></div>
     <div class="field-label" style="margin-top:0">Which account each folder is for</div>
-    ${subs.map(f => `<label class="field" style="margin-top:8px"><span>${esc(f)}</span><select data-map="${esc(f)}"><option value="">Not set</option>${mine.map(a => `<option value="${a.id}" ${(map[f] || accountForFolder(f)?.id) === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>`).join('')}
+    ${subs.map(f => `<label class="field" style="margin-top:8px"><span>${esc(f)}</span><select data-map="${esc(f)}"><option value="">Not set</option>${mine.map(a => `<option value="${a.id}" ${map[f] === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>`).join('')}
     <p class="tiny muted" style="margin-top:8px">Zerodha, CAS, EPF and Investments readers are added once I have a masked sample of each file.</p>
     <div style="display:flex;gap:8px;margin-top:14px"><button class="btn primary" style="flex:1" id="sync">${icon('refresh', 17)}Sync now</button><button class="btn" id="disc">Disconnect</button></div>`;
   $$('[data-map]', box).forEach(sel => sel.onchange = () => { const m = folderMap(); m[sel.dataset.map] = sel.value || undefined; store('folderMap', JSON.stringify(m)); toast('Saved'); });
@@ -1414,7 +1404,7 @@ function screenMore(main) {
         <div class="row" data-sw="wife@demo">${tile('user', '--c-rose', 'sm')}<div class="mid"><span class="t1">View as “Wife”</span><span class="t2">Check what's private vs shared</span></div></div>
         <div class="row" id="reset">${tile('refresh', '--c-gray', 'sm')}<div class="mid"><span class="t1">Reset demo data</span></div></div></div>` : ''}
       <button class="btn danger block" id="out" style="margin-top:22px">${icon('logout', 18)}Sign out</button>
-      <p class="tiny muted" style="text-align:center;margin-top:12px">${APP_NAME} v1.7 · ${isDemo ? 'demo mode' : 'connected'}</p>
+      <p class="tiny muted" style="text-align:center;margin-top:12px">${APP_NAME} v1.7.1 · ${isDemo ? 'demo mode' : 'connected'}</p>
     </div></div>`;
   loadIdentities(main);
   loadFolderCard(main);

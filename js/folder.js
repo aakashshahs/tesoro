@@ -2,7 +2,7 @@
 // Files are read locally in the browser; they are never uploaded anywhere.
 // Only the transactions parsed from them are saved to the database.
 
-export const LAYOUT = ['HDFC Bank', 'HDFC Card', 'Zerodha', 'CAS', 'EPF', 'Investments', 'Processed'];
+export const LAYOUT = ['Processed'];   // only the archive folder is created; you name your own statement folders
 export const STATEMENT_FOLDERS = ['HDFC Bank', 'HDFC Card'];           // readers ready today
 export const PENDING_FOLDERS = ['Zerodha', 'CAS', 'EPF', 'Investments']; // readers built once samples arrive
 const READABLE = /\.(csv|xls|xlsx|txt)$/i;
