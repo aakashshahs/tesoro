@@ -3,7 +3,9 @@ import { readRows, detectHeader, guessMapping, buildTransactions } from './impor
 import { parseNarration } from './categorize.js';
 import { checkStatement, possibleDuplicates, pairTransfers } from './reconcile.js';
 import { ssyVerify } from './ssy.js';
-import { identifyStatement, matchAccount, isVerified } from './identify.js';
+import { identifyStatement, matchAccount, isVerified, accountNameFor } from './identify.js';
+import { READERS, kindLabel, readerFor } from './readers.js';
+import { AGENTS, LOG, STATE, onAgents, emit as aEmit, start as aStart, step as aStep, report as aRep, count as aCount } from './agents.js';
 import { icon } from './icons.js';
 import { parseSpoken, speechSupported, listen } from './voice.js';
 import { folderSupported, getHandle, pickFolder, clearHandle, hasPermission, scan, moveToProcessed, ensureLayout } from './folder.js';
@@ -206,7 +208,7 @@ function scoped(rows) {
 // ------------------------------------------------------------------ boot & routing
 async function boot() {
   applyTheme();
-  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
   const qs = new URLSearchParams(location.search + '&' + location.hash.replace(/^#/, ''));
   const authErr = qs.get('error_description');
   S.session = await api.session();
@@ -230,7 +232,7 @@ async function afterAuth() {
   render();
   autoSync().finally(() => guard(runReconciliation));
 }
-function route() { const r = location.hash.replace(/^#\/?/, '').split('?')[0]; return NAV.some(n => n.id === r) || ['review', 'search', 'alerts'].includes(r) ? r : 'home'; }
+function route() { const r = location.hash.replace(/^#\/?/, '').split('?')[0]; return NAV.some(n => n.id === r) || ['review', 'search', 'alerts', 'agents'].includes(r) ? r : 'home'; }
 const go = r => { if (route() === r) render(); else location.hash = '#' + r; };
 
 function render() {
@@ -245,6 +247,7 @@ function render() {
         ${NAV.map(n => `<a href="#${n.id}" class="${r === n.id ? 'active' : ''}">${icon(n.i, 20)}${n.l}</a>`).join('')}
         <a href="#search" class="${r === 'search' ? 'active' : ''}">${icon('search', 20)}Search</a>
         <a href="#alerts" class="${r === 'alerts' ? 'active' : ''}">${icon('bell', 20)}Checks & alerts <span class="nbadge hidden" data-badge></span></a>
+        <a href="#agents" class="${r === 'agents' ? 'active' : ''}">${icon('sparkles', 20)}Agents</a>
         <button class="btn primary" data-add>${icon('plus', 18)}${addLabel}</button>
         <div class="foot"><span class="avatar sm">${esc(initials(S.displayName))}</span><div><b>${esc(S.displayName)}</b><div class="tiny muted">${esc(S.household?.name || '')}</div></div></div>
       </aside>
@@ -258,7 +261,7 @@ function render() {
   $$('[data-add]').forEach(b => b.onclick = () => { haptic(); r === 'invest' ? holdingSheet() : txnSheet(); });
   const main = $('#main');
   if (S.openAlerts != null) setTimeout(() => $$('[data-badge]').forEach(el => { el.textContent = S.openAlerts || ''; el.classList.toggle('hidden', !S.openAlerts); }), 0);
-  ({ home: screenHome, txns: screenTxns, import: screenImport, invest: screenInvest, more: screenMore, review: screenReview, search: screenSearch, alerts: screenAlerts })[r](main);
+  ({ home: screenHome, txns: screenTxns, import: screenImport, invest: screenInvest, more: screenMore, review: screenReview, search: screenSearch, alerts: screenAlerts, agents: screenAgents })[r](main);
 }
 const demoBanner = () => isDemo ? `<div class="demo-banner">${icon('info-circle', 16)}Demo mode — sample data, saved only in this browser.</div>` : '';
 const head = (title, sub = '', right = '') => `${demoBanner()}<div class="page-head"><div class="grow">${sub ? `<div class="sub">${sub}</div>` : ''}<h1>${title}</h1></div>${right}</div>`;
@@ -797,6 +800,7 @@ async function screenAlerts(main) {
     const act = b.dataset.act;
     if (act === 'go-review') return go('review');
     if (act === 'go-invest') return go('invest');
+    const fin = aStart('applier', `Applying your answer: ${n?.title || act}`);
     const ok = await guard(async () => {
       if (act === 'dup-del') { await api.remove('transactions', n.ref.manual); }
       if (act === 'dup-keep') { const all = await api.select('transactions', { eq: { id: n.ref.manual } }); const t = all[0]; if (t) await api.update('transactions', t.id, { notes: `${t.notes || ''} [not-duplicate]`.trim() }); }
@@ -804,8 +808,96 @@ async function screenAlerts(main) {
       await resolve(n.id);
       return true;
     }, act === 'dup-del' ? 'Manual entry removed' : 'Done');
+    fin(ok ? ({ 'dup-del': 'Removed the typed duplicate', 'dup-keep': 'Kept both — will not ask again', relabel: 'Marked as Self transfer on both sides' }[act] || 'Question closed') : 'Could not apply', ok ? 'done' : 'fail');
     if (ok) { invalidate(); await guard(runReconciliation); screenAlerts(main); }
   });
+}
+
+
+// ------------------------------------------------------------------ AGENTS (live view of the engines at work)
+const STAGES = [['found', 'Found'], ['read', 'Read'], ['identify', 'Identify'], ['reader', 'Reader'], ['account', 'Account'], ['parse', 'Parse'], ['prove', 'Prove'], ['save', 'Save']];
+const LV = { pass: ['circle-check', '--c-mint'], done: ['circle-check', '--c-mint'], warn: ['alert-triangle', '--c-amber'], fail: ['x', '--c-rose'], question: ['help-circle', '--c-violet'], info: ['arrow-right', '--c-sky'] };
+const STATUS_L = { idle: 'Idle', working: 'Working', done: 'Done', blocked: 'Blocked a file', waiting: 'Needs you' };
+const agentOf = id => AGENTS.find(a => a.id === id);
+const clock = t => new Date(t).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+
+// Two made-up HDFC-style statements for the test run: one clean, one with a single amount changed.
+function sampleStatement(tamper) {
+  const lines = [['02/12/26', 'UPI-GROCER-SHOP@OKAXIS-UTIB0000001-1-UPI', 1640, 0], ['04/12/26', 'UPI-BLINKIT-BLINKIT@HDFCBANK-HDFC0000001-2-UPI', 820, 0], ['09/12/26', 'NEFT CR-SAMPLE EMPLOYER-SALARY DEC', 0, 150000], ['12/12/26', 'ACH D- SAMPLE INSURANCE-POLICY', 4000, 0], ['18/12/26', 'UPI-UNKNOWN PERSON-PERSON@OKSBI-SBIN0000001-3-UPI', 2500, 0], ['24/12/26', 'UPI-SWIGGY-SWIGGY@ICICI-ICIC0000001-4-UPI', 640, 0]];
+  let bal = 50000, dr = 0, cr = 0, nd = 0, nc = 0;
+  const body = lines.map(([d, n, o, i]) => { bal = Math.round((bal - o + i) * 100) / 100; if (o) { dr += o; nd++; } if (i) { cr += i; nc++; } return [d, n, '0', d, o || '', i || '', bal]; });
+  if (tamper) body[1][4] = 870;
+  const rows = [['HDFC BANK Ltd.  Statement of accounts'], ['Account No :******0000  Sample'], ['Statement From  :  01/12/26   To  :  31/12/26'], [''], ['Date', 'Narration', 'Chq./Ref.No.', 'Value Dt', 'Withdrawal Amt.', 'Deposit Amt.', 'Closing Balance'], ...body, [''], ['STATEMENT SUMMARY  :-'], ['Opening Balance', 'Debits', 'Credits', 'Closing Bal'], [50000, dr, cr, bal], ['Dr Count', 'Cr Count'], [nd, nc]];
+  const csv = rows.map(r => r.join(',')).join('\n');
+  const name = tamper ? 'Sample_HDFC_Savings_XXXXXXXX0000_altered.csv' : 'Sample_HDFC_Savings_XXXXXXXX0000_Dec2026.csv';
+  return new File([csv], name, { type: 'text/csv' });
+}
+
+async function testRun() {
+  const res = { imported: 0, dupes: 0, files: 0, warned: 0, created: [], ask: [], needsSetup: [], unknown: [], unverified: [], pdf: [], errors: [] };
+  const done = aStart('loader', 'Test run with two made-up statements');
+  for (const f of [sampleStatement(false), sampleStatement(true)]) await processFile({ file: f, name: f.name, where: `Test / ${f.name}`, res, askBy: {}, dryRun: true });
+  done(`Test run finished · ${res.tested || 0} passed · ${res.errors.length} blocked · nothing saved`, res.errors.length ? 'fail' : 'done');
+  await runReconciliation();
+}
+
+function screenAgents(main) {
+  const hasFolder = folderSupported();
+  main.innerHTML = head('Agents', 'Live processing') + `
+    <div class="card hero agents-hero"><div class="label">${icon('sparkles', 15)}Tesoro agents</div>
+      <div class="big" id="ag-headline" style="font-size:1.7rem">All agents idle</div>
+      <div class="hero-sub" id="ag-sub">Statements are read on this device. Every step below is measured live.</div>
+      <div class="ag-actions">
+        ${hasFolder ? `<button class="btn sm lime" id="ag-sync">${icon('refresh', 16)}Sync folder</button>` : ''}
+        <button class="btn sm ghost-light" id="ag-check">${icon('shield-check', 16)}Run all checks</button>
+        <button class="btn sm ghost-light" id="ag-test">${icon('sparkles', 16)}Test run</button>
+      </div></div>
+    <div class="ag-grid" id="ag-grid"></div>
+    <div class="card" style="margin-top:14px"><div class="section-title" style="margin:0 0 10px"><h2>Pipeline</h2><span class="tiny muted" id="pl-file">waiting for a file</span></div><div class="pipeline" id="pipeline">${STAGES.map(([k, l], i) => `<div class="pl-step" data-st="${k}"><span class="pl-dot">${i + 1}</span><span class="pl-l">${l}</span></div>`).join('')}</div></div>
+    <div class="section-title"><h2>Live activity</h2><span class="tiny muted"><span class="live-dot"></span>live</span></div>
+    <div class="list feed" id="feed"></div>
+    <p class="tiny muted" style="margin:10px 4px 0">Test run uses two made-up statements (one with an altered amount) and saves nothing. Real statements never leave this device; only checked transactions go to your database.</p>`;
+  const grid = $('#ag-grid', main), feed = $('#feed', main), pl = { file: '', stage: '', fail: false, reached: new Set() };
+  const card = a => {
+    const s = STATE[a.id];
+    const extra = a.id === 'reader' ? `${READERS.filter(r => r.verified).length} verified · ${READERS.filter(r => !r.verified).length} waiting` : Object.entries(s.counts).map(([k, v]) => `${v} ${k}`).join(' · ') || '—';
+    return `<div class="ag-card ${s.status}" data-ag="${a.id}">
+      <div class="ag-top">${tile(a.icon, a.color, 'sm')}<span class="ag-pill ${s.status}">${s.status === 'working' ? '<i class="spin"></i>' : ''}${STATUS_L[s.status] || s.status}</span></div>
+      <div class="tiny muted" style="margin-top:10px">Agent ${a.n}</div><b class="ag-name">${a.name}</b>
+      <div class="tiny muted">${a.role}</div>
+      <div class="ag-now">${esc(s.current || (a.id === 'reader' ? READERS.filter(r => r.verified).map(r => r.id).join(', ') : 'Waiting for work'))}</div>
+      <div class="ag-foot"><span>${esc(extra)}</span><span>${s.lastMs != null ? s.lastMs + ' ms' : ''}</span></div></div>`;
+  };
+  const paintCards = () => { grid.innerHTML = AGENTS.map(card).join(''); const w = AGENTS.filter(a => STATE[a.id].status === 'working'); $('#ag-headline', main).textContent = w.length ? `${w.map(a => a.name).join(' + ')} working…` : LOG[0] ? 'Ready' : 'All agents idle'; if (LOG[0]) $('#ag-sub', main).textContent = `Last activity ${clock(LOG[0].at)} · ${LOG.length} steps logged this session`; };
+  const paintPipe = () => {
+    $('#pl-file', main).textContent = pl.file || 'waiting for a file';
+    const idx = STAGES.findIndex(([k]) => k === pl.stage);
+    $$('.pl-step', main).forEach((el, i) => { el.className = 'pl-step' + (i < idx || (i === idx && !pl.fail && pl.reached.has('save') && pl.stage === 'save') ? ' ok' : '') + (i === idx ? (pl.fail ? ' bad' : ' now') : ''); });
+  };
+  const row = ev => { const [ic, col] = LV[ev.level] || LV.info; const a = agentOf(ev.agent); return `<div class="row feed-row" style="cursor:default;align-items:flex-start">${tile(ic, col, 'sm')}<div class="mid"><span class="t1" style="white-space:normal">${esc(ev.title)}</span>${ev.detail ? `<span class="t2" style="white-space:normal;display:block">${esc(ev.detail)}</span>` : ''}<span class="tiny muted">${clock(ev.at)} · ${a ? a.name : ev.agent}${ev.file ? ' · ' + esc(ev.file) : ''}</span></div>${ev.ms != null ? `<span class="tiny muted" style="white-space:nowrap">${ev.ms} ms</span>` : ''}</div>`; };
+  feed.innerHTML = LOG.slice(0, 60).map(row).join('') || `<div class="row" style="cursor:default"><div class="mid"><span class="t2">Nothing yet — tap Test run, Sync folder or Run all checks.</span></div></div>`;
+  paintCards(); paintPipe();
+  // Events arrive in bursts of a few milliseconds; they are shown one by one (≈90 ms apart) so each step can be seen. Timings shown are the real ones.
+  const queue = [];
+  let timer = null;
+  const drain = () => {
+    const ev = queue.shift();
+    if (!ev || !document.body.contains(feed)) { timer = null; return; }
+    if (feed.querySelector('.mid .t2') && !feed.querySelector('.feed-row')) feed.innerHTML = '';
+    feed.insertAdjacentHTML('afterbegin', row(ev));
+    feed.firstElementChild.classList.add('enter');
+    while (feed.children.length > 80) feed.lastElementChild.remove();
+    if (ev.file && ev.stage) { if (ev.file !== pl.file) { pl.file = ev.file; pl.reached = new Set(); pl.fail = false; } pl.stage = ev.stage; pl.reached.add(ev.stage); if (ev.level === 'fail') pl.fail = true; paintPipe(); }
+    paintCards();
+    timer = setTimeout(drain, 90);
+  };
+  const off = onAgents(ev => { queue.push(ev); if (!timer) drain(); });
+  const stop = new MutationObserver(() => { if (!document.body.contains(feed)) { off(); stop.disconnect(); } });
+  stop.observe(document.body, { childList: true, subtree: true });
+  const busy = async (btn, fn) => { btn.disabled = true; try { await guard(fn); } finally { btn.disabled = false; refreshBadge(); } };
+  if (hasFolder) $('#ag-sync', main).onclick = e => busy(e.currentTarget, async () => { const r = await syncFolder({ interactive: true }); if (r) S.folderResult = r; });
+  $('#ag-check', main).onclick = e => busy(e.currentTarget, runReconciliation);
+  $('#ag-test', main).onclick = e => busy(e.currentTarget, testRun);
 }
 
 // ------------------------------------------------------------------ REVIEW INBOX
@@ -847,8 +939,11 @@ async function screenReview(main) {
     const i = +b.dataset.save, g = list[i], catId = $(`[data-cat="${i}"]`, main).value;
     if (!catId) return toast('Choose a category first', true);
     const ok = await guard(async () => {
+      const fin = aStart('applier', `Applying: ${g.payee || 'payee'} → ${cat(catId)?.name}`);
       for (const t of g.txns) await api.update('transactions', t.id, { category_id: catId, needs_review: false, review_reason: null });
-      if ($(`[data-rem="${i}"]`, main).checked && g.payee && g.payee.length >= 3) await saveRule(g.payee, catId);
+      const rule = $(`[data-rem="${i}"]`, main).checked && g.payee && g.payee.length >= 3;
+      if (rule) await saveRule(g.payee, catId);
+      fin(`${g.txns.length} row(s) filed under ${cat(catId)?.name}${rule ? ' · rule saved for future imports' : ''}`);
       return true;
     });
     if (ok) done(i, `Saved ${g.txns.length} · ${cat(catId)?.name}`);
@@ -1004,7 +1099,7 @@ async function prepareChecks(account, rows, headerIdx, built) {
     dates.length ? api.select('transactions', { eq: { account_id: account.id }, gte: { txn_date: dates[0] }, lte: { txn_date: dates.at(-1) } }) : [],
     api.select('account_balances', { eq: { account_id: account.id } }),
   ]);
-  return checkStatement({ rows, headerIdx, built, existing, stored });
+  return checkStatement({ rows, headerIdx, built, existing, stored, kind: account.type });
 }
 /** Saves a statement that passed its checks: batch record, transactions (duplicates skipped), daily balances. */
 async function commitImport({ account, fileName, built, check, map, vis }) {
@@ -1043,6 +1138,7 @@ async function notify(list) {
  * Deterministic — it never guesses, merges or changes amounts on its own.
  */
 async function runReconciliation() {
+  const finish = aStart('reconciler', 'Full sweep of all saved data');
   const [txns, batches, holdings, htx, notes] = await Promise.all([
     api.select('transactions', { order: ['txn_date', true] }),
     api.select('import_batches', { eq: { owner_id: me() } }),
@@ -1051,6 +1147,7 @@ async function runReconciliation() {
     api.select('notifications', { eq: { owner_id: me() } }),
   ]);
   const mine = txns.filter(t => t.owner_id === me());
+  aEmit('reconciler', 'Loaded saved data', { level: 'pass', detail: `${mine.length} transactions · ${batches.length} statements · ${holdings.length} investments` });
   const found = [];
   const report = { accounts: [], transfers: null, duplicates: 0, review: 0, ssy: [] };
   // 1. Coverage per account: which periods are loaded, and gaps between statements
@@ -1062,6 +1159,7 @@ async function runReconciliation() {
     const failed = bs.filter(b => b.status === 'warn');
     report.accounts.push({ account: a, ranges: merged, statements: bs.length, warnings: failed.length, txns: mine.filter(t => t.account_id === a.id).length });
   }
+  { const gaps = found.filter(f => f.kind === 'gap').length; aEmit('reconciler', 'Statement coverage', { level: gaps ? 'question' : 'pass', detail: `${report.accounts.length} accounts · ${gaps ? gaps + ' gap(s) between statements' : 'no gaps between loaded statements'}` }); }
   // 2. Transfers between your own accounts must appear on both sides
   const selfId = S.categories.find(c => c.name === 'Self transfer')?.id;
   const outs = mine.filter(t => t.category_id === selfId && t.direction === 'debit' && t.account_id);
@@ -1072,13 +1170,28 @@ async function runReconciliation() {
   tp.unmatched.forEach(o => found.push({ kind: 'transfer', severity: 'question', title: `Transfer of ${fmt(o.amount)} on ${dLabel(o.txn_date)} not found in the other account`, body: `${acct(o.account_id)?.name || 'An account'} sent ${fmt(o.amount)} as a self transfer, but no matching credit appears in your other loaded accounts within 3 days. Where did it go?`, ref: { txn: o.id }, fingerprint: `transfer:${o.id}` }));
   const relabel = tp.matched.filter(([, c]) => c.category_id !== selfId).map(([, c]) => c.id);
   if (relabel.length) found.push({ kind: 'transfer-label', severity: 'question', title: `${relabel.length} incoming transfer${relabel.length > 1 ? 's' : ''} match money you sent yourself`, body: 'They pair exactly (same amount, within 3 days) with self transfers from your other account. Mark them as Self transfer so they are not counted as income?', ref: { ids: relabel }, fingerprint: `transfer-label:${relabel.length}:${relabel[0]}` });
+  aEmit('reconciler', 'Self transfers on both sides', { level: tp.unmatched.length ? 'question' : 'pass', detail: `${tp.matched.length} paired · ${tp.unmatched.length} unpaired · ${tp.notLoaded.length} other side not loaded yet` });
+  // 2b. Credit card bills: every payment leaving a bank account must arrive on a card statement, and every payment a card received must have left a bank account
+  const billId = S.categories.find(c => c.name === 'Credit card bill')?.id;
+  const typeOf = id => acct(id)?.type;
+  const billOuts = mine.filter(t => t.category_id === billId && t.direction === 'debit' && typeOf(t.account_id) === 'bank');
+  const cardIns = mine.filter(t => t.direction === 'credit' && typeOf(t.account_id) === 'credit_card' && t.category_id === billId);
+  const cardCov = coverage.filter(c => typeOf(c.account_id) === 'credit_card'), bankCov = coverage.filter(c => typeOf(c.account_id) === 'bank');
+  const bp = pairTransfers(billOuts, cardIns, cardCov);
+  const back = pairTransfers(cardIns, billOuts, bankCov);
+  report.cardBills = { matched: bp.matched.length, unmatched: bp.unmatched.length + back.unmatched.length, notLoaded: bp.notLoaded.length + back.notLoaded.length };
+  bp.unmatched.forEach(o => found.push({ kind: 'cardbill', severity: 'question', title: `Card payment of ${fmt(o.amount)} on ${dLabel(o.txn_date)} not found on a card statement`, body: `${acct(o.account_id)?.name || 'Your bank'} paid ${fmt(o.amount)} towards a credit card, but no loaded card statement shows it arriving within 3 days. Which card was it for — or is that card's statement not loaded yet?`, ref: { txn: o.id }, fingerprint: `cardbill:${o.id}` }));
+  back.unmatched.forEach(c => found.push({ kind: 'cardbill', severity: 'question', title: `${acct(c.account_id)?.name || 'Card'} received ${fmt(c.amount)} on ${dLabel(c.txn_date)} — paid from where?`, body: `No loaded bank account shows this payment leaving within 3 days. Was it paid from another account (e.g. one not in Tesoro), or through CRED?`, ref: { txn: c.id }, fingerprint: `cardbill-in:${c.id}` }));
+  aEmit('reconciler', 'Card bills on both sides', { level: report.cardBills.unmatched ? 'question' : 'pass', detail: `${report.cardBills.matched} paired · ${report.cardBills.unmatched} unpaired · ${report.cardBills.notLoaded} other side not loaded yet` });
   // 3. Manual entries that may duplicate an imported one
   const dups = possibleDuplicates(mine);
   report.duplicates = dups.length;
   dups.forEach(d => found.push({ kind: 'duplicate', severity: 'question', title: `Same payment twice? ${fmt(d.manual.amount)}`, body: `You added “${d.manual.merchant || 'an expense'}” on ${dLabel(d.manual.txn_date)} by hand, and the statement has ${fmt(d.imported.amount)} on ${dLabel(d.imported.txn_date)} (${(d.imported.merchant || '').slice(0, 30)}). If they're the same, the manual one should go so it isn't counted twice.`, ref: { manual: d.manual.id, imported: d.imported.id }, fingerprint: `dup:${d.manual.id}:${d.imported.id}` }));
+  aEmit('reconciler', 'Typed vs imported duplicates', { level: dups.length ? 'question' : 'pass', detail: dups.length ? `${dups.length} possible — asking you` : 'none found' });
   // 4. Items waiting for your answer
   report.review = mine.filter(t => t.needs_review).length;
   if (report.review) found.push({ kind: 'review', severity: 'question', title: `${report.review} transaction${report.review > 1 ? 's' : ''} need a category`, body: "Tesoro couldn't be sure what these were for. Answer once per payee in Review.", fingerprint: `review:open` });
+  aEmit('reconciler', 'Categories confirmed', { level: report.review ? 'question' : 'pass', detail: report.review ? `${report.review} waiting in Review` : 'every row has a category' });
   // 5. SSY interest, per account
   for (const h of holdings.filter(h => h.asset_type === 'ssy')) {
     const ledger = htx.filter(x => x.holding_id === h.id).map(x => ({ date: x.txn_date, amount: Number(x.amount), kind: x.kind }));
@@ -1087,6 +1200,7 @@ async function runReconciliation() {
     report.ssy.push({ holding: h, findings: res });
     res.filter(f => f.severity !== 'pass').forEach(f => found.push({ kind: 'ssy', severity: f.severity === 'fail' ? 'fail' : f.severity, title: f.title, body: f.body, ref: { holding: h.id }, fingerprint: `ssy:${h.id}:${f.fy || 'x'}:${f.title}` }));
   }
+  { const s = report.ssy.flatMap(x => x.findings); aEmit('reconciler', 'SSY interest', { level: s.some(f => f.severity === 'fail') ? 'fail' : s.some(f => f.severity !== 'pass') ? 'question' : 'pass', detail: report.ssy.length ? `${report.ssy.length} account(s) · ${s.filter(f => f.severity === 'pass').length} year(s) verified` : 'no SSY accounts yet' }); }
   // 6. Insurance premiums due in the next 30 days
   holdings.filter(h => h.asset_type === 'insurance' && h.next_premium_due && (new Date(h.next_premium_due) - Date.now()) / 864e5 <= 30)
     .forEach(h => found.push({ kind: 'premium', severity: 'info', title: `${h.name}: premium due ${dLabel(h.next_premium_due)}`, body: h.premium_amount ? `${fmt(h.premium_amount)} · ${h.holder_label}` : h.holder_label, ref: { holding: h.id }, fingerprint: `premium:${h.id}:${h.next_premium_due}` }));
@@ -1096,6 +1210,7 @@ async function runReconciliation() {
   const auto = ['gap', 'transfer', 'transfer-label', 'duplicate', 'review', 'ssy', 'premium'];
   for (const n of notes.filter(n => n.status === 'open' && auto.includes(n.kind) && !live.has(n.fingerprint))) await api.update('notifications', n.id, { status: 'resolved', resolved_at: new Date().toISOString() });
   report.at = new Date().toISOString();
+  { const q = found.filter(f => f.severity === 'question').length, fl = found.filter(f => f.severity === 'fail').length; finish(fl ? `Sweep done · ${fl} failed · ${q} question(s)` : q ? `Sweep done · ${q} question(s) for you` : 'Sweep done · all reconciled', fl ? 'fail' : q ? 'question' : 'done'); }
   S.recon = report;
   store('reconAt', report.at);
   await refreshBadge();
@@ -1114,13 +1229,78 @@ const myAccounts = () => S.accounts.filter(a => a.owner_id === me() && a.type !=
 const idKey = id => `${id.institution}|${id.kind}|${id.last4}`;
 const idLabel = id => `${id.institution} ${id.kind === 'credit_card' ? 'card' : 'account'} ··${id.last4}`;
 async function createAccountFor(id) {
-  const row = { name: `${id.institution} ··${id.last4}`, institution: id.institution, type: id.kind, last4: id.last4, household_id: S.householdId, owner_id: me() };
+  const row = { name: accountNameFor(id), institution: id.institution, type: id.kind, last4: id.last4, household_id: S.householdId, owner_id: me() };
   const a = (await api.insert('accounts', [row]))[0]; S.accounts.push(a); return a;
 }
 
+// Loads ONE statement: identify → reader → account → read → prove (file gate) → save.
+// Used by folder sync and by the test run on the Agents screen (dryRun: nothing is saved).
+async function processFile({ file, name, where, res, askBy, after = null, dryRun = false }) {
+  const F = where;
+  aEmit('loader', 'Found a file', { detail: where, file: F, stage: 'found' });
+  if (/\.pdf$/i.test(name)) { res.pdf.push(where); aEmit('loader', 'PDF waits for its reader', { level: 'warn', detail: 'PDF reading is being added', file: F, stage: 'identify' }); return; }
+  const rows = await aStep('loader', 'Read the file', async () => { const r = await readRows(file); return aRep(r, 'pass', `${r.length} lines read on this device`); }, { file: F, stage: 'read' });
+  const h = detectHeader(rows);
+  const id = identifyStatement(rows, name, h);
+  if (id.conflict) { res.errors.push(`${where}: ${id.conflict} Not imported.`); aEmit('loader', 'File name and statement disagree', { level: 'fail', detail: id.conflict, file: F, stage: 'identify' }); return; }
+  if (!id.institution || !id.kind || !id.last4) {
+    const missing = [!id.institution && 'bank name', !id.kind && 'account or card', !id.last4 && 'last 4 digits'].filter(Boolean);
+    res.unknown.push({ where, missing });
+    aEmit('loader', "Couldn't tell which account", { level: 'question', detail: `Missing: ${missing.join(', ')}. Nothing guessed.`, file: F, stage: 'identify' });
+    return;
+  }
+  const both = id.source?.statement?.last4 && id.source?.fileName?.last4;
+  aEmit('loader', `Identified ${idLabel(id)}`, { level: 'pass', detail: both ? 'file name and statement agree' : id.source?.statement?.last4 ? 'from the statement' : 'from the file name', file: F, stage: 'identify' });
+  const rd = readerFor(id);
+  if (!rd) { res.unverified.push({ where, label: idLabel(id) }); aEmit('reader', `No verified reader yet for ${idLabel(id)}`, { level: 'question', detail: 'The file waits. Send a sample to build one.', file: F, stage: 'reader' }); return; }
+  aEmit('reader', `Reader ${rd.id}`, { level: 'pass', detail: `verified ${rd.verified.on} · proof: ${rd.proof}`, file: F, stage: 'reader' });
+  let account;
+  if (dryRun) account = { id: 'test-run', type: id.kind, name: `Test ${idLabel(id)}`, default_upi_mode: 'gpay' };
+  else {
+    const m = matchAccount(id, myAccounts()); account = m.account;
+    if (!account) {
+      if (m.candidates.length) { (askBy[idKey(id)] ||= { id, candidates: m.candidates, files: [] }).files.push(where); aEmit('loader', `Which account is ${idLabel(id)}?`, { level: 'question', detail: 'Asked once, then automatic', file: F, stage: 'account' }); return; }
+      account = await createAccountFor(id); res.created.push(account.name);
+      aEmit('loader', `New account ${account.name}`, { level: 'pass', detail: 'named from the statement', file: F, stage: 'account' });
+    } else aEmit('loader', `Matched to ${account.name}`, { level: 'pass', file: F, stage: 'account' });
+  }
+  if (h < 0) { res.errors.push(`${where}: couldn't find the column headings`); aEmit('loader', 'No column headings found', { level: 'fail', file: F, stage: 'parse' }); return; }
+  const sig = rows[h].map(c => String(c).trim().toLowerCase()).join('|');
+  let map = account.import_mapping?.signature === sig ? account.import_mapping : null, auto = false;
+  if (!map) {
+    const g = guessMapping(rows[h]);
+    const bankOk = id.kind === 'bank' && g.date >= 0 && g.description >= 0 && g.mode === 'split' && g.balance >= 0;
+    const cardOk = id.kind === 'credit_card' && g.date >= 0 && g.description >= 0 && g.amount >= 0 && g.drcr >= 0;
+    if (bankOk || cardOk) { map = { ...g, signature: sig, visibility: 'private' }; auto = true; }
+    else { res.needsSetup.push({ folder: where.split(' / ')[0], name, file, account, after }); aEmit('loader', 'New column layout — set up once', { level: 'question', file: F, stage: 'parse' }); return; }
+  }
+  const built = await aStep('loader', 'Turn rows into transactions', async () => {
+    const b = await buildTransactions(rows, h, map, { account, rules: S.rules, categories: S.categories, visibility: map.visibility || 'private', householdId: S.householdId });
+    const rv = b.txns.filter(t => t.needs_review).length;
+    return aRep(b, 'pass', `${b.txns.length} transactions · ${b.txns.length - rv} categorised · ${rv} to ask you`);
+  }, { file: F, stage: 'parse' });
+  const done = aStart('reconciler', `File gate · ${name}`);
+  const check = dryRun ? checkStatement({ rows, headerIdx: h, built, existing: [], stored: [], kind: account.type }) : await prepareChecks(account, rows, h, built);
+  for (const c of check.checks) { aEmit('reconciler', c.label, { level: c.status, detail: c.detail, file: F, stage: 'prove' }); aCount('reconciler', c.status); }
+  // Columns read automatically are only trusted when the bank's own numbers prove them right.
+  const proof = check.checks.find(c => c.id === (id.kind === 'credit_card' ? 'summary' : 'chain'));
+  if (check.status === 'fail' || (auto && proof?.status !== 'pass')) {
+    const why = check.checks.filter(c => c.status === 'fail' || (auto && c === proof)).map(c => `${c.label}: ${c.detail}`).join(' · ');
+    res.errors.push(`${where}: BLOCKED — ${why}`);
+    done(`Blocked ${name} — nothing saved`, 'fail');
+    if (!dryRun) await notify([{ kind: 'import', severity: 'fail', title: `${name} was not imported`, body: why, fingerprint: `blocked:${account.id}:${name}` }]);
+    return;
+  }
+  done(`${name} passed the gate`, check.status === 'warn' ? 'warn' : 'done');
+  if (dryRun) { res.tested = (res.tested || 0) + 1; aEmit('loader', 'Test run — nothing saved', { level: 'pass', detail: `${built.txns.length} transactions would be saved`, file: F, stage: 'save' }); return; }
+  const { n } = await aStep('loader', 'Save to your database', async () => { const r = await commitImport({ account, fileName: name, built, check, map: auto ? map : undefined, vis: map.visibility }); return aRep(r, 'pass', `${r.n} new · ${built.txns.length - r.n} already saved, skipped`); }, { file: F, stage: 'save' });
+  res.imported += n; res.dupes += built.txns.length - n; res.files++; if (check.status === 'warn') res.warned++;
+  aCount('loader', 'rows', n); aCount('loader', 'files');
+  if (after) { await after(); aEmit('loader', 'Moved to Processed', { level: 'pass', file: F, stage: 'save' }); }
+}
+
 // Reads every statement under the master folder (any subfolder, any name). The account is worked out from the
-// bank name and account/card number printed in the statement — never from the folder name. When that is not
-// certain, the file waits and Tesoro asks.
+// file name and the statement itself — never from the folder name. When that is not certain, the file waits and Tesoro asks.
 async function syncFolder({ interactive = false } = {}) {
   if (!folderSupported()) { if (interactive) toast('Open Tesoro in Chrome or Edge on your laptop to use the folder.', true); return null; }
   const root = await getHandle();
@@ -1131,49 +1311,19 @@ async function syncFolder({ interactive = false } = {}) {
   const res = { imported: 0, dupes: 0, files: 0, warned: 0, created: [], ask: [], needsSetup: [], unknown: [], unverified: [], pdf: [], errors: [] };
   const askBy = {};
   const ym = ymOf(new Date());
-  for (const { folder, dir, files } of await scan(root)) {
-    for (const f of files) {
-      const where = folder ? `${folder} / ${f.name}` : f.name;
-      if (f.pdf) { res.pdf.push(where); continue; }
-      if (!f.readable) continue;
-      try {
-        const file = await f.handle.getFile();
-        const rows = await readRows(file);
-        const h = detectHeader(rows);
-        const id = identifyStatement(rows, f.name, h);
-        if (id.conflict) { res.errors.push(`${where}: ${id.conflict} Not imported.`); continue; }
-        if (!id.institution || !id.kind || !id.last4) { res.unknown.push(where); continue; }
-        if (!isVerified(id)) { res.unverified.push({ where, label: idLabel(id) }); continue; }
-        let { account, candidates } = matchAccount(id, myAccounts());
-        if (!account) {
-          if (candidates.length) { const k = idKey(id); (askBy[k] ||= { id, candidates, files: [] }).files.push(where); continue; }
-          account = await createAccountFor(id); res.created.push(account.name);
-        }
-        if (h < 0) { res.errors.push(`${where}: couldn't find the column headings`); continue; }
-        const sig = rows[h].map(c => String(c).trim().toLowerCase()).join('|');
-        let map = account.import_mapping?.signature === sig ? account.import_mapping : null, auto = false;
-        if (!map) {
-          const g = guessMapping(rows[h]);
-          if (g.date >= 0 && g.description >= 0 && g.mode === 'split' && g.balance >= 0) { map = { ...g, signature: sig, visibility: 'private' }; auto = true; }
-          else { res.needsSetup.push({ folder: folder || 'TESORO', name: f.name, file, account, after: () => moveToProcessed(root, folder || 'Other', dir, f.name, file, ym) }); continue; }
-        }
-        const built = await buildTransactions(rows, h, map, { account, rules: S.rules, categories: S.categories, visibility: map.visibility || 'private', householdId: S.householdId });
-        const check = await prepareChecks(account, rows, h, built);
-        const chain = check.checks.find(c => c.id === 'chain');
-        // Columns read automatically are only trusted if every row's running balance proves them right.
-        if (check.status === 'fail' || (auto && chain?.status !== 'pass')) {
-          const why = check.checks.filter(c => c.status === 'fail' || (auto && c.id === 'chain')).map(c => `${c.label}: ${c.detail}`).join(' · ');
-          res.errors.push(`${where}: BLOCKED — ${why}`);
-          await notify([{ kind: 'import', severity: 'fail', title: `${f.name} was not imported`, body: why, fingerprint: `blocked:${account.id}:${f.name}` }]);
-          continue;
-        }
-        const { n } = await commitImport({ account, fileName: f.name, built, check, map: auto ? map : undefined, vis: map.visibility });
-        res.imported += n; res.dupes += built.txns.length - n; res.files++; if (check.status === 'warn') res.warned++;
-        await moveToProcessed(root, folder || 'Other', dir, f.name, file, ym);
-      } catch (e) { console.error(e); res.errors.push(`${where}: ${e.message || e}`); }
-    }
+  const done = aStart('loader', `Scanning ${root.name}`);
+  const found = await scan(root);
+  const all = found.flatMap(x => x.files.filter(f => f.readable || f.pdf).map(f => ({ ...f, folder: x.folder, dir: x.dir })));
+  aEmit('loader', `${all.length} file${all.length === 1 ? '' : 's'} waiting`, { level: all.length ? 'info' : 'pass', detail: found.filter(x => x.folder).map(x => x.folder).join(' · ') || 'no subfolders' });
+  for (const f of all) {
+    const where = f.folder ? `${f.folder} / ${f.name}` : f.name;
+    try {
+      const file = await f.handle.getFile();
+      await processFile({ file, name: f.name, where, res, askBy, after: () => moveToProcessed(root, f.folder || 'Other', f.dir, f.name, file, ym) });
+    } catch (e) { console.error(e); res.errors.push(`${where}: ${e.message || e}`); aEmit('loader', 'Error', { level: 'fail', detail: `${where}: ${e.message || e}`, file: where }); }
   }
   res.ask = Object.values(askBy);
+  done(res.files ? `${res.imported} new transactions from ${res.files} file${res.files > 1 ? 's' : ''}` : 'Nothing new imported', res.errors.length ? 'fail' : res.ask.length || res.unknown.length || res.unverified.length ? 'question' : 'done');
   store('folderLast', new Date().toISOString());
   if (res.imported || res.created.length) invalidate();
   if (res.files) await runReconciliation();
@@ -1189,10 +1339,10 @@ function folderResultSheet(r) {
     : item('circle-check', '--c-gray', (r.ask.length || r.needsSetup.length || r.unknown.length || r.unverified.length || r.pdf.length || r.errors.length) ? 'Nothing imported yet' : 'All caught up — no new statements', ''));
   r.created.forEach(n => rows.push(item('building-bank', '--c-teal', `New account added: ${esc(n)}`, 'Found on the statement. Rename it in Settings → Accounts if you like.')));
   r.ask.forEach((x, i) => rows.push(`<div class="row" style="cursor:default;flex-wrap:wrap">${tile('help-circle', '--c-amber', 'sm')}<div class="mid"><span class="t1" style="white-space:normal">Which account is ${esc(idLabel(x.id))}?</span><span class="t2" style="white-space:normal">${x.files.length} file${x.files.length > 1 ? 's' : ''} · asked once, then automatic</span>
-      <select data-ask="${i}" style="margin-top:8px;width:100%"><option value="">Choose…</option>${x.candidates.map(a => `<option value="${a.id}">${esc(a.name)}</option>`).join('')}<option value="new">A new account (${esc(x.id.institution)} ··${esc(x.id.last4)})</option></select></div></div>`));
+      <select data-ask="${i}" style="margin-top:8px;width:100%"><option value="">Choose…</option>${x.candidates.map(a => `<option value="${a.id}">${esc(a.name)}</option>`).join('')}<option value="new">A new account (${esc(accountNameFor(x.id))})</option></select></div></div>`));
   r.needsSetup.forEach((x, i) => rows.push(item('adjustments-horizontal', '--c-amber', esc(x.name), `First time for this format — check the columns once and it's automatic after that.`, `<button class="btn sm primary" data-setup="${i}">Set up</button>`)));
   r.unverified.forEach(x => rows.push(item('clock-hour-4', '--c-gray', `${esc(x.where)}`, `${esc(x.label)} — this reader isn't verified yet, so the file waits. Send me a masked sample and I'll add it.`)));
-  r.unknown.forEach(x => rows.push(item('help-circle', '--c-gray', esc(x), "Couldn't find the bank name and account number on this file, so it waits. Nothing was guessed.")));
+  r.unknown.forEach(x => rows.push(item('help-circle', '--c-gray', esc(x.where), `Neither the file name nor the statement says the ${esc(x.missing.join(', '))}, so it waits. Nothing was guessed. Rename the file to include them, e.g. HDFC_Savings_XXXX7841.xls.`)));
   r.pdf.forEach(x => rows.push(item('file-text', '--c-gray', esc(x), 'PDF reader comes next. For now, download the CSV/Excel version into the same folder.')));
   r.errors.forEach(x => rows.push(item('alert-triangle', '--c-rose', esc(x), '')));
   openSheet('Statements folder', `<div class="list">${rows.join('')}</div>
@@ -1243,7 +1393,9 @@ async function loadFolderCard(main) {
   const ok = await hasPermission(root);
   const last = store('folderLast');
   box.innerHTML = `<div class="row" style="cursor:default;padding:0 0 12px">${tile('folder', '--c-teal', 'sm')}<div class="mid"><span class="t1">${esc(root.name)}</span><span class="t2">${ok ? `Ready${last ? ' · last synced ' + esc(new Date(last).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })) : ''}` : 'Needs permission — tap Sync now'}</span></div></div>
-    <p class="tiny muted" style="margin:0">Drop statements in any subfolder, with any names. Tesoro reads the bank name and account or card number printed on each statement to know which account it is — and asks you once if it can't be sure.</p>
+    <div class="field-label" style="margin-top:0">Readers</div>
+    <div class="tags" style="margin:4px 0 10px">${READERS.map(r => `<span class="tag" title="${esc(r.verified ? 'Verified ' + r.verified.on + ' on ' + r.verified.sample : r.status || 'not built yet')}">${r.verified ? '✓' : '…'} ${esc(r.institution)} ${esc(kindLabel(r.kind))}${r.formats.includes('pdf') && r.formats.length === 1 ? ' (PDF)' : ''}</span>`).join('')}</div>
+    <p class="tiny muted" style="margin:0">Drop statements in any subfolder, with any names. Tesoro reads each file name and the statement itself — bank, savings/current/card and last 4 digits — to know which account it is, and asks you once if it can't be sure.</p>
     <div style="display:flex;gap:8px;margin-top:14px"><button class="btn primary" style="flex:1" id="sync">${icon('refresh', 17)}Sync now</button><button class="btn" id="disc">Disconnect</button></div>`;
   $('#sync', box).onclick = async e => { e.currentTarget.disabled = true; const r = await guard(() => syncFolder({ interactive: true })); if (r && r !== true) folderResultSheet(r); loadFolderCard(main); };
   $('#disc', box).onclick = async () => { await clearHandle(); toast('Folder disconnected — your files are untouched'); loadFolderCard(main); };
@@ -1412,6 +1564,7 @@ function screenMore(main) {
       <div class="set-title">Sign-in methods</div>
       <div class="list" id="idents"><div class="row" style="cursor:default"><div class="mid"><span class="t2">Loading…</span></div></div></div>
       <p class="tiny muted" style="margin:8px 6px 0">Link Google or Microsoft so any of them opens this same account.</p>
+      <a class="card agents-link" href="#agents" style="margin:0 0 14px;display:flex;align-items:center;gap:12px;text-decoration:none;color:inherit">${tile('sparkles', '--c-violet', 'sm')}<div class="grow"><b>Agents</b><div class="tiny muted">Watch the loader, reconciler and answer applier work live</div></div>${icon('chevron-right', 18)}</a>
       <div class="set-title">Statements folder</div>
       <div class="card" style="margin:0" id="folder-card"><p class="small muted">Checking…</p></div>
       <div class="set-title">Appearance</div>
@@ -1438,7 +1591,7 @@ function screenMore(main) {
         <div class="row" data-sw="wife@demo">${tile('user', '--c-rose', 'sm')}<div class="mid"><span class="t1">View as “Wife”</span><span class="t2">Check what's private vs shared</span></div></div>
         <div class="row" id="reset">${tile('refresh', '--c-gray', 'sm')}<div class="mid"><span class="t1">Reset demo data</span></div></div></div>` : ''}
       <button class="btn danger block" id="out" style="margin-top:22px">${icon('logout', 18)}Sign out</button>
-      <p class="tiny muted" style="text-align:center;margin-top:12px">${APP_NAME} v1.8 · ${isDemo ? 'demo mode' : 'connected'}</p>
+      <p class="tiny muted" style="text-align:center;margin-top:12px">${APP_NAME} v1.9 · ${isDemo ? 'demo mode' : 'connected'}</p>
     </div></div>`;
   loadIdentities(main);
   loadFolderCard(main);
